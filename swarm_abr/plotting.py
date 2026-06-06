@@ -13,7 +13,6 @@ def plot_timeseries(events: pd.DataFrame, out_dir: Path) -> None:
     _plot_line(events, out_dir / "bitrate_over_time.png", "bitrate_kbps", "Bitrate (kbps)")
     _plot_line(events, out_dir / "buffer_over_time.png", "buffer_after_s", "Buffer (s)")
     _plot_line(events, out_dir / "qoe_cumsum_over_time.png", "qoe", "Cumulative QoE", cumulative=True)
-    _plot_jain(events, out_dir / "jain_bitrate_over_time.png")
     if {"cdn_bytes", "p2p_bytes"}.issubset(events.columns):
         fig, ax = plt.subplots(figsize=(8, 4))
         for client_id, group in events.groupby("client_id"):
@@ -61,41 +60,6 @@ def _plot_line(events: pd.DataFrame, path: Path, column: str, ylabel: str, cumul
     ax.set_ylabel(ylabel)
     ax.grid(True, alpha=0.25)
     ax.legend()
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-def _plot_jain(events: pd.DataFrame, path: Path, window_s: float = 20.0) -> None:
-    if "bitrate_kbps" not in events or "timestamp_s" not in events:
-        return
-    client_ids = sorted(events["client_id"].unique())
-    if not client_ids:
-        return
-    start = float(events["timestamp_s"].min())
-    end = float(events["timestamp_s"].max())
-    rows = []
-    t = start
-    while t <= end:
-        window = events[(events["timestamp_s"] >= t) & (events["timestamp_s"] < t + window_s)]
-        if not window.empty:
-            values = []
-            for client_id in client_ids:
-                group = window[window["client_id"] == client_id]
-                values.append(float(group["bitrate_kbps"].mean()) if not group.empty else 0.0)
-            total = sum(values)
-            denom = len(values) * sum(value * value for value in values)
-            jain = (total * total / denom) if denom else 1.0
-            rows.append((t + window_s, jain))
-        t += window_s
-    if not rows:
-        return
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.plot([row[0] for row in rows], [row[1] for row in rows])
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Jain bitrate index")
-    ax.set_ylim(0, 1.02)
-    ax.grid(True, alpha=0.25)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)

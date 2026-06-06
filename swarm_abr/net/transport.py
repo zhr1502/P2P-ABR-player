@@ -43,15 +43,6 @@ class TcpDirectTransport:
                     pass
         raise TransportError(f"could not connect to peer {peer.client_id}: {last_error}")
 
-    def ping(self, peer: PeerInfo) -> float:
-        start = time.monotonic()
-        with self.connect(peer) as sock:
-            send_frame(sock, {"type": "ping"})
-            response = recv_json(sock)
-        if response.get("status") != "ok":
-            raise TransportError(f"ping failed: {response}")
-        return time.monotonic() - start
-
     def request(
         self,
         peer: PeerInfo,

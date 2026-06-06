@@ -99,20 +99,35 @@ def test_netns_runtime_commands_include_per_client_urls() -> None:
     assert "http://10.88.0.1:9000" in client_commands[0]
     assert "--origin-url" in client_commands[0]
     assert "http://10.88.0.1:9100" in client_commands[0]
-    assert "--bitrates-kbps" in client_commands[0]
-    assert "300,750,1200,1850,2850,4300" in client_commands[0]
+    assert "--bitrates-kbps" not in client_commands[0]
+    assert "--chunk-duration-s" not in client_commands[0]
+    assert "--ttl-s" not in client_commands[0]
+    assert "--log-level" in client_commands[0]
+    assert "info" in client_commands[0]
     assert "--realtime" in client_commands[0]
 
 
 def test_netns_server_uses_real_default_bitrate_ladder() -> None:
     commands = build_server_commands(NetnsTopology(clients=1, chunks=3))
+    tracker = commands[0]
     origin = commands[1]
+    assert "--ttl-s" in tracker
+    assert "30.0" in tracker
+    assert "--client-timeout-s" in tracker
+    assert "60.0" in tracker
+    assert "--expire-interval-s" in tracker
+    assert "1.0" in tracker
+    assert "--log-level" in tracker
+    assert "info" in tracker
     assert "--qualities" in origin
     assert "6" in origin
-    assert "--bitrates-kbps" in origin
-    assert "300,750,1200,1850,2850,4300" in origin
+    assert "--bitrates-kbps" not in origin
     assert "--chunk-duration-s" in origin
     assert "4.0" in origin
+    assert "--log-level" in origin
+    assert "info" in origin
+    assert "--log-file" not in tracker
+    assert "--log-file" not in origin
 
 
 def test_netns_runner_parses_origin_ladder_args(tmp_path) -> None:
@@ -127,8 +142,65 @@ def test_netns_runner_parses_origin_ladder_args(tmp_path) -> None:
     assert topology.bitrates_kbps == (500, 1000)
     assert topology.chunk_duration_s == 2.0
     assert f"--manifest {manifest}" in rendered
-    assert "--bitrates-kbps 500,1000" in rendered
+    assert "--bitrates-kbps 500,1000" not in rendered
     assert "--chunk-duration-s 2.0" in rendered
+    client_command = next(command for command in build_client_commands(topology) if "swarm-client-standalone" in command)
+    assert "--bitrates-kbps" not in client_command
+    assert "--chunk-duration-s" not in client_command
+
+
+def test_netns_runner_parses_origin_m4s_root(tmp_path) -> None:
+    root = tmp_path / "video_server"
+    (root / "video1").mkdir(parents=True)
+    (root / "video2").mkdir(parents=True)
+    (root / "video1" / "1.m4s").write_bytes(b"a" * 3)
+    (root / "video2" / "1.m4s").write_bytes(b"b" * 5)
+    (root / "Manifest.mpd").write_text(
+        """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><AdaptationSet>
+<SegmentTemplate timescale="1000" duration="4000" startNumber="1"/>
+<Representation id="video2" bandwidth="2000000"/>
+<Representation id="video1" bandwidth="500000"/>
+</AdaptationSet></Period></MPD>
+""",
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(["--dry-run", "--chunks", "1", "--origin-m4s-root", str(root)])
+    topology = topology_from_args(args)
+    rendered = format_commands(build_experiment_plan(topology))
+    assert topology.bitrates_kbps == (500, 2000)
+    assert f"--m4s-root {root}" in rendered
+    assert "--bitrates-kbps 500,2000" not in rendered
+    client_command = next(command for command in build_client_commands(topology) if "swarm-client-standalone" in command)
+    assert "--bitrates-kbps" not in client_command
+
+
+def test_netns_runner_uses_all_m4s_chunks_when_chunks_unspecified(tmp_path) -> None:
+    root = tmp_path / "video_server"
+    (root / "video1").mkdir(parents=True)
+    for number in range(1, 4):
+        (root / "video1" / f"{number}.m4s").write_bytes(b"x" * number)
+
+    args = build_parser().parse_args(["--dry-run", "--origin-m4s-root", str(root)])
+    topology = topology_from_args(args)
+    origin_command = build_server_commands(topology)[1]
+    client_command = build_client_commands(topology)[0]
+
+    assert topology.chunks == 3
+    assert "--chunks" in client_command
+    assert "3" in client_command
+    assert "--chunks" in origin_command
+    assert "3" in origin_command
+
+
+def test_netns_runner_passes_explicit_bitrate_override_to_origin() -> None:
+    args = build_parser().parse_args(["--dry-run", "--chunks", "1", "--bitrates-kbps", "500,1000"])
+    topology = topology_from_args(args)
+    origin_command = build_server_commands(topology)[1]
+    assert "--bitrates-kbps" in origin_command
+    assert "500,1000" in origin_command
+    client_command = build_client_commands(topology)[0]
+    assert "--bitrates-kbps" not in client_command
 
 
 def test_netns_client_commands_can_disable_realtime() -> None:
@@ -155,7 +227,7 @@ def test_netns_service_probe_commands_run_from_client_namespace() -> None:
     rendered = format_commands(commands)
     assert "ip netns exec abr-client-0" in rendered
     assert "http://10.88.0.1:9000/healthz" in rendered
-    assert "http://10.88.0.1:9100/sizes?chunk_id=0&qualities=6" in rendered
+    assert "http://10.88.0.1:9100/manifest" in rendered
     assert "timeout=4.0" in rendered
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from swarm_abr.client.runner import run_client_smoke
+from swarm_abr.client.runner import run_loopback_clients
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.eval.report import EvaluationScenario, load_comparison, write_evaluation_report
 
@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
     parser.add_argument("--run-loopback", action="store_true", help="Generate CDN-only and Swarm-P2P loopback inputs first.")
+    parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], default="info")
     return parser
 
 
@@ -31,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     compare_dir = args.compare_dir or args.out_dir / "compare"
     if args.run_loopback:
-        run_client_smoke(
+        run_loopback_clients(
             clients=args.clients,
             chunks=args.chunks,
             stagger_s=args.stagger_s,
@@ -46,8 +47,9 @@ def main(argv: list[str] | None = None) -> int:
                 swarm_size=args.swarm_size,
                 mab_initial_rate_mbps=args.mab_initial_rate_mbps,
             ),
+            log_level=args.log_level,
         )
-        run_client_smoke(
+        run_loopback_clients(
             clients=args.clients,
             chunks=args.chunks,
             stagger_s=args.stagger_s,
@@ -61,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
                 swarm_size=args.swarm_size,
                 mab_initial_rate_mbps=args.mab_initial_rate_mbps,
             ),
+            log_level=args.log_level,
         )
     scenario = EvaluationScenario(
         name=args.scenario_name,

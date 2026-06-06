@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from swarm_abr.net.models import ChunkKey, PeerInfo
 from swarm_abr.net.origin import fetch_chunk, fetch_chunk_range
-from swarm_abr.net.pool import PeerConnectionPool
 from swarm_abr.net.serve import micro_range
 from swarm_abr.net.transport import TcpDirectTransport
 
@@ -68,8 +67,7 @@ def fetch_chunk_via_peers_with_size(
         raise ValueError("micro_chunks must be positive")
     if chunk_size_bytes < 0:
         raise ValueError("chunk_size_bytes must be non-negative")
-    pool = PeerConnectionPool(transport=transport or TcpDirectTransport())
-    pool.update_peers(peers)
+    transport = transport or TcpDirectTransport()
     p2p_results: dict[int, tuple[str, bytes]] = {}
     failed: dict[int, str] = {}
     selected = peers[:micro_chunks]
@@ -78,7 +76,7 @@ def fetch_chunk_via_peers_with_size(
         futures = {}
         for micro_idx, peer in enumerate(selected):
             key = ChunkKey(chunk_id=chunk_id, quality_idx=quality_idx, micro_idx=micro_idx)
-            future = executor.submit(pool.request, peer.client_id, key, micro_chunks, deadline_s)
+            future = executor.submit(transport.request, peer, key, micro_chunks, deadline_s)
             futures[future] = (micro_idx, peer.client_id)
         for future in concurrent.futures.as_completed(futures):
             micro_idx, peer_id = futures[future]
@@ -86,7 +84,6 @@ def fetch_chunk_via_peers_with_size(
                 p2p_results[micro_idx] = (peer_id, future.result())
             except Exception:
                 failed[micro_idx] = peer_id
-    pool.close_all()
 
     parts: list[MicroFetchPart] = []
     assembled = []

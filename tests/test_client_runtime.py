@@ -1,6 +1,8 @@
+import time
+
 from swarm_abr.client.client import ClientConfig, SwarmClient
 from swarm_abr.client.tracker_api import register_chunk, register_client
-from swarm_abr.client.runner import run_client_smoke, start_local_runtime
+from swarm_abr.client.runner import run_loopback_clients, start_local_runtime
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.metrics import summarize_events
 from swarm_abr.net.origin import fetch_chunk, sizes_from_bitrates_kbps
@@ -31,8 +33,38 @@ def test_swarm_client_cdn_only_has_zero_offload() -> None:
         runtime.stop()
 
 
-def test_run_client_smoke_offloads_with_staggered_clients(tmp_path) -> None:
-    result = run_client_smoke(
+def test_swarm_client_logs_initialization_and_decisions(capsys) -> None:
+    config = SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0)
+    runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=config.ttl_s)
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+                log_level="debug",
+            ),
+            config,
+        )
+        client.run()
+    finally:
+        runtime.stop()
+
+    text = capsys.readouterr().out
+    assert "client_init" in text
+    assert "client_tracker_config" in text
+    assert "client_origin_manifest" in text
+    assert "client_decision" in text
+    assert "client_download_done" in text
+    assert "[DEBUG]" in text
+
+
+def test_run_loopback_clients_offloads_with_staggered_clients(tmp_path) -> None:
+    result = run_loopback_clients(
         clients=3,
         chunks=4,
         stagger_s=4.0,
@@ -45,8 +77,8 @@ def test_run_client_smoke_offloads_with_staggered_clients(tmp_path) -> None:
     assert (tmp_path / "events.csv").exists()
 
 
-def test_run_client_smoke_cdn_only_outputs_zero_offload(tmp_path) -> None:
-    result = run_client_smoke(
+def test_run_loopback_clients_cdn_only_outputs_zero_offload(tmp_path) -> None:
+    result = run_loopback_clients(
         clients=2,
         chunks=3,
         stagger_s=4.0,
@@ -58,7 +90,7 @@ def test_run_client_smoke_cdn_only_outputs_zero_offload(tmp_path) -> None:
 
 
 def test_single_client_never_labels_origin_fallback_as_p2p(tmp_path) -> None:
-    result = run_client_smoke(
+    result = run_loopback_clients(
         clients=1,
         chunks=10,
         stagger_s=4.0,
@@ -71,7 +103,7 @@ def test_single_client_never_labels_origin_fallback_as_p2p(tmp_path) -> None:
 
 
 def test_client_waits_for_buffer_space_before_downloading_more(tmp_path) -> None:
-    result = run_client_smoke(
+    result = run_loopback_clients(
         clients=1,
         chunks=10,
         stagger_s=4.0,
@@ -89,7 +121,7 @@ def test_client_waits_for_buffer_space_before_downloading_more(tmp_path) -> None
 
 
 def test_later_clients_can_p2p_after_quality_ramp(tmp_path) -> None:
-    result = run_client_smoke(
+    result = run_loopback_clients(
         clients=8,
         chunks=12,
         stagger_s=4.0,
@@ -103,7 +135,7 @@ def test_later_clients_can_p2p_after_quality_ramp(tmp_path) -> None:
         assert "P2P" in set(tail["source"])
 
 
-def test_swarm_client_falls_back_to_cdn_when_peer_fails() -> None:
+def test_swarm_client_falls_back_to_cdn_when_peer_fails(capsys) -> None:
     config = SwarmAbrConfig(w_incentive=20.0, base_deadline_s=0.1, micro_chunks=2, mab_initial_rate_mbps=5.0)
     runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=config.ttl_s)
     try:
@@ -130,6 +162,7 @@ def test_swarm_client_falls_back_to_cdn_when_peer_fails() -> None:
             config,
         )
         events = client.run()
+        text = capsys.readouterr().out
         assert len(events) == 1
         row = events.iloc[0]
         assert row["source"] == "P2P"
@@ -140,6 +173,8 @@ def test_swarm_client_falls_back_to_cdn_when_peer_fails() -> None:
         _, summary = summarize_events(events)
         assert summary["ddl_fallback_rate"] > 0.0
         assert client.mab.estimate(1).failures > 0
+        assert "client_ddl_miss" in text
+        assert "[WARN]" in text
     finally:
         runtime.stop()
 
@@ -175,8 +210,8 @@ def test_swarm_client_high_buffer_decides_before_post_download_sleep() -> None:
         runtime.stop()
 
 
-def test_run_client_smoke_events_have_expected_columns(tmp_path) -> None:
-    result = run_client_smoke(clients=1, chunks=2, out_dir=tmp_path, p2p_enabled=False)
+def test_run_loopback_clients_events_have_expected_columns(tmp_path) -> None:
+    result = run_loopback_clients(clients=1, chunks=2, out_dir=tmp_path, p2p_enabled=False)
     expected = {
         "client_id",
         "timestamp_s",
@@ -198,8 +233,8 @@ def test_run_client_smoke_events_have_expected_columns(tmp_path) -> None:
     assert expected.issubset(set(result.events.columns))
 
 
-def test_run_client_smoke_uses_real_bitrate_sized_origin(tmp_path) -> None:
-    result = run_client_smoke(
+def test_run_loopback_clients_uses_real_bitrate_sized_origin(tmp_path) -> None:
+    result = run_loopback_clients(
         clients=1,
         chunks=1,
         out_dir=tmp_path,
@@ -212,3 +247,187 @@ def test_run_client_smoke_uses_real_bitrate_sized_origin(tmp_path) -> None:
     assert row["bitrate_kbps"] in {500, 1000}
     assert row["chunk_size_bytes"] in expected_sizes
     assert row["chunk_size_bytes"] == expected_sizes[int(row["quality_idx"])]
+
+
+def test_swarm_client_loads_origin_manifest_for_ladder_and_sizes() -> None:
+    config = SwarmAbrConfig(p2p_enabled=False, p_chunk_s=2.0, w_incentive=0.0)
+    runtime = start_local_runtime(
+        "127.0.0.1",
+        chunks=1,
+        qualities=2,
+        ttl_s=config.ttl_s,
+        bitrates_kbps=[500, 1000],
+        chunk_duration_s=2.0,
+    )
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+                bitrates_kbps=(1, 2, 3),
+                chunk_duration_s=99.0,
+            ),
+            config,
+        )
+        events = client.run()
+        row = events.iloc[0]
+        assert client.bitrates_kbps == (500, 1000)
+        assert client.chunk_duration_s == 2.0
+        assert row["bitrate_kbps"] in {500, 1000}
+        assert row["chunk_size_bytes"] in sizes_from_bitrates_kbps([500, 1000], 2.0)
+    finally:
+        runtime.stop()
+
+
+def test_swarm_client_can_use_all_manifest_chunks() -> None:
+    config = SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0)
+    runtime = start_local_runtime("127.0.0.1", chunks=3, qualities=1, ttl_s=config.ttl_s)
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=None,
+                p2p_enabled=False,
+            ),
+            config,
+        )
+        events = client.run()
+        assert len(events) == 3
+        assert client.target_chunks == 3
+    finally:
+        runtime.stop()
+
+
+def test_swarm_client_uses_tracker_ttl_for_upload_store() -> None:
+    runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=7.5)
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+            ),
+            SwarmAbrConfig(p2p_enabled=False, ttl_s=99.0, w_incentive=0.0),
+        )
+        client.run()
+        assert client.abr_config.ttl_s == 7.5
+        assert client.store.ttl_s == 7.5
+    finally:
+        runtime.stop()
+
+
+def test_swarm_client_advertises_reachable_address_when_bound_to_all_interfaces() -> None:
+    config = SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0)
+    runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=config.ttl_s)
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+                upload_host="0.0.0.0",
+            ),
+            config,
+        )
+        client.run()
+        snapshot = runtime.tracker_state.snapshot()
+        candidates = snapshot["clients"][0]["candidates"]
+        assert candidates[0]["ip"] == "127.0.0.1"
+    finally:
+        runtime.stop()
+
+
+def test_swarm_client_background_heartbeat_keeps_tracker_registration_alive() -> None:
+    runtime = start_local_runtime(
+        "127.0.0.1",
+        chunks=1,
+        qualities=1,
+        ttl_s=30.0,
+        client_timeout_s=0.2,
+        expire_interval_s=0.02,
+    )
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+                stop_upload_on_finish=False,
+            ),
+            SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0),
+        )
+        client._load_tracker_config()
+        client._load_origin_manifest()
+        client.upload.start()
+        from swarm_abr.net.candidates import upload_candidate_for_url
+
+        client.advertised_candidate = upload_candidate_for_url(runtime.tracker_url, client.upload.port, client.upload.host)
+        client._register_with_tracker(reason="test")
+        client._start_heartbeat_loop()
+        time.sleep(0.5)
+        snapshot = runtime.tracker_state.snapshot()
+        assert [row["client_id"] for row in snapshot["clients"]] == ["client-0"]
+    finally:
+        client.close()
+        runtime.stop()
+
+
+def test_swarm_client_reregisters_and_retries_register_chunk_after_expire() -> None:
+    runtime = start_local_runtime(
+        "127.0.0.1",
+        chunks=1,
+        qualities=1,
+        ttl_s=30.0,
+        client_timeout_s=0.05,
+        expire_interval_s=1.0,
+    )
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+            ),
+            SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0),
+        )
+        client._load_tracker_config()
+        client._load_origin_manifest()
+        client.upload.start()
+        from swarm_abr.net.candidates import upload_candidate_for_url
+
+        client.advertised_candidate = upload_candidate_for_url(runtime.tracker_url, client.upload.port, client.upload.host)
+        client._register_with_tracker(reason="test")
+        time.sleep(0.08)
+        runtime.tracker_state.expire()
+        client._register_chunk_with_retry(0, 0)
+        snapshot = runtime.tracker_state.snapshot()
+        assert [row["client_id"] for row in snapshot["clients"]] == ["client-0"]
+        assert snapshot["chunks"][0]["chunk_id"] == 0
+    finally:
+        client.close()
+        runtime.stop()

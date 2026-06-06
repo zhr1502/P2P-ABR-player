@@ -31,7 +31,7 @@ class NetnsTopology:
     clients: int = 4
     chunks: int = 8
     stagger_s: float = 4.0
-    out_dir: Path = Path("results/netns_client_smoke")
+    out_dir: Path = Path("results/netns_client")
     bridge: str = "abr-br0"
     server_ns: str = "abr-server"
     server_veth_host: str = "abr-srvh"
@@ -41,6 +41,9 @@ class NetnsTopology:
     server_ip: str = "10.88.0.1"
     tracker_port: int = 9000
     origin_port: int = 9100
+    ttl_s: float = 30.0
+    client_timeout_s: float = 60.0
+    expire_interval_s: float = 1.0
     client_upload_mbit: int = 20
     client_delay_ms: int = 20
     client_loss_pct: float = 0.0
@@ -51,10 +54,13 @@ class NetnsTopology:
     disable_p2p: bool = False
     bitrates_kbps: tuple[int, ...] = tuple(VIDEO_BITRATES_KBPS)
     chunk_duration_s: float = CHUNK_DURATION_S
+    origin_bitrates_override: tuple[int, ...] | None = None
     origin_manifest: Path | None = None
+    origin_m4s_root: Path | None = None
     origin_base_size: int | None = None
     startup_timeout_s: float = 10.0
     disable_bridge_netfilter: bool = True
+    log_level: str = "info"
     extra_client_args: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -79,7 +85,7 @@ def check_netns_requirements() -> None:
     if missing:
         raise RuntimeError(f"missing required system tools: {', '.join(missing)}")
     if os.geteuid() != 0:
-        raise PermissionError("netns/tc runner requires root; use loopback smoke in this environment")
+        raise PermissionError("netns/tc runner requires root; use loopback client runner in this environment")
 
 
 def check_cleanup_requirements() -> None:
@@ -241,6 +247,14 @@ def build_server_commands(topology: NetnsTopology) -> list[list[str]]:
             topology.server_ip,
             "--port",
             str(topology.tracker_port),
+            "--ttl-s",
+            str(topology.ttl_s),
+            "--client-timeout-s",
+            str(topology.client_timeout_s),
+            "--expire-interval-s",
+            str(topology.expire_interval_s),
+            "--log-level",
+            topology.log_level,
         ],
         [
             "ip",
@@ -258,14 +272,19 @@ def build_server_commands(topology: NetnsTopology) -> list[list[str]]:
             str(len(topology.bitrates_kbps)),
             "--chunk-duration-s",
             str(topology.chunk_duration_s),
+            "--log-level",
+            topology.log_level,
         ],
     ]
     origin_command = commands[-1]
     if topology.origin_manifest is not None:
         origin_command.extend(["--manifest", str(topology.origin_manifest)])
+    if topology.origin_m4s_root is not None:
+        origin_command.extend(["--m4s-root", str(topology.origin_m4s_root)])
     elif topology.origin_base_size is not None:
         origin_command.extend(["--base-size", str(topology.origin_base_size)])
-    origin_command.extend(["--bitrates-kbps", _format_bitrates(topology.bitrates_kbps)])
+    if topology.origin_bitrates_override is not None:
+        origin_command.extend(["--bitrates-kbps", _format_bitrates(topology.origin_bitrates_override)])
     return commands
 
 
@@ -283,7 +302,7 @@ def build_client_commands(topology: NetnsTopology) -> list[list[str]]:
             ns,
             CLIENT_COMMAND,
             "--session-id",
-            "netns-smoke",
+            "netns-run",
             "--client-id",
             f"client-{idx}",
             "--token",
@@ -298,12 +317,10 @@ def build_client_commands(topology: NetnsTopology) -> list[list[str]]:
             str(idx * topology.stagger_s),
             "--upload-host",
             client_ip,
-            "--chunk-duration-s",
-            str(topology.chunk_duration_s),
-            "--bitrates-kbps",
-            _format_bitrates(topology.bitrates_kbps),
             "--out-dir",
             str(topology.out_dir / f"client-{idx}"),
+            "--log-level",
+            topology.log_level,
         ]
         if topology.client_realtime:
             command.append("--realtime")
@@ -329,7 +346,7 @@ def build_server_probe_commands(topology: NetnsTopology) -> list[list[str]]:
 
 def _build_probe_commands(topology: NetnsTopology, namespace: str) -> list[list[str]]:
     tracker_url = f"http://{topology.server_ip}:{topology.tracker_port}/healthz"
-    origin_url = f"http://{topology.server_ip}:{topology.origin_port}/sizes?chunk_id=0&qualities={len(topology.bitrates_kbps)}"
+    origin_url = f"http://{topology.server_ip}:{topology.origin_port}/manifest"
     timeout_s = _service_probe_timeout_s(topology)
     return [
         _python_urlopen_command(namespace, tracker_url, timeout_s),
@@ -652,9 +669,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--cleanup-only", action="store_true", help="delete the namespaces and bridge for this topology, then exit")
     parser.add_argument("--clients", type=int, default=4)
-    parser.add_argument("--chunks", type=int, default=8)
+    parser.add_argument("--chunks", type=int, help="number of chunks to run; defaults to origin manifest length or 8 synthetic chunks")
     parser.add_argument("--stagger-s", type=float, default=4.0)
-    parser.add_argument("--out-dir", type=Path, default=Path("results/netns_client_smoke"))
+    parser.add_argument("--out-dir", type=Path, default=Path("results/netns_client"))
     parser.add_argument(
         "--startup-timeout-s",
         type=float,
@@ -670,7 +687,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qualities", type=int, help="number of quality levels to expose from the origin ladder")
     parser.add_argument("--bitrates-kbps", help="comma-separated bitrate ladder for origin bytes and client labels")
     parser.add_argument("--chunk-duration-s", type=float, default=CHUNK_DURATION_S)
+    parser.add_argument("--ttl-s", type=float, default=30.0, help="tracker chunk TTL advertised to clients")
+    parser.add_argument("--client-timeout-s", type=float, default=60.0, help="tracker heartbeat timeout for clients")
+    parser.add_argument("--expire-interval-s", type=float, default=1.0, help="tracker background expiration interval")
     parser.add_argument("--origin-manifest", type=Path, help="JSON/YAML/DASH/HLS manifest for synthetic origin sizes")
+    parser.add_argument("--origin-m4s-root", type=Path, help="directory containing Manifest.mpd/manifest.json and video*/N.m4s")
     parser.add_argument("--origin-base-size", type=int, help="use old linear origin sizes instead of bitrate sizing")
     parser.add_argument(
         "--keep-bridge-netfilter",
@@ -704,22 +725,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cdn-egress-mbit", type=int, default=100, help="server namespace egress rate for CDN/origin bytes")
     parser.add_argument("--cdn-delay-ms", type=int, default=0, help="server namespace egress delay for CDN/origin bytes")
     parser.add_argument("--cdn-loss-pct", type=float, default=0.0, help="server namespace egress loss percentage")
+    parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], default="info")
     return parser
 
 
 def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
+    if args.origin_manifest is not None and args.origin_m4s_root is not None:
+        raise ValueError("--origin-manifest and --origin-m4s-root are mutually exclusive")
     requested_bitrates = parse_bitrates_kbps(args.bitrates_kbps) if args.bitrates_kbps else None
+    origin_uses_m4s = args.origin_m4s_root is not None or (
+        args.origin_manifest is not None and args.origin_manifest.is_dir()
+    )
     origin_ladder = resolve_origin_ladder(
         num_chunks=args.chunks,
         qualities=args.qualities,
         base_size=args.origin_base_size,
-        bitrates_kbps=requested_bitrates,
+        bitrates_kbps=requested_bitrates if requested_bitrates is not None or not origin_uses_m4s else None,
         chunk_duration_s=args.chunk_duration_s,
         manifest=args.origin_manifest,
+        m4s_root=args.origin_m4s_root,
     )
     return NetnsTopology(
         clients=args.clients,
-        chunks=args.chunks,
+        chunks=len(origin_ladder.chunk_sizes_bytes),
         stagger_s=args.stagger_s,
         out_dir=args.out_dir,
         client_upload_mbit=args.client_upload_mbit,
@@ -728,14 +756,20 @@ def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
         cdn_egress_mbit=args.cdn_egress_mbit,
         cdn_delay_ms=args.cdn_delay_ms,
         cdn_loss_pct=args.cdn_loss_pct,
+        ttl_s=args.ttl_s,
+        client_timeout_s=args.client_timeout_s,
+        expire_interval_s=args.expire_interval_s,
         client_realtime=not args.no_client_realtime,
         disable_p2p=args.disable_p2p,
         bitrates_kbps=tuple(origin_ladder.bitrates_kbps),
         chunk_duration_s=origin_ladder.chunk_duration_s,
+        origin_bitrates_override=tuple(requested_bitrates) if requested_bitrates is not None else None,
         origin_manifest=args.origin_manifest,
+        origin_m4s_root=args.origin_m4s_root,
         origin_base_size=args.origin_base_size,
         startup_timeout_s=args.startup_timeout_s,
         disable_bridge_netfilter=not args.keep_bridge_netfilter,
+        log_level=args.log_level,
     )
 
 

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-
-import numpy as np
+from typing import Callable, TypeVar
 
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.model import Decision, ScoreBreakdown, Source, SwarmAbrState
+
+PeerT = TypeVar("PeerT")
 
 
 @dataclass
@@ -98,11 +99,70 @@ class CdnOnlyBolaPolicy(SwarmBolaPolicy):
         super().__init__(config=cdn_config, name="cdn_only_bola")
 
 
-def argmax_quality(scores: list[ScoreBreakdown], source: Source) -> int:
-    if source == Source.CDN:
-        values = [score.rho_cdn if score.rho_cdn is not None else -float("inf") for score in scores]
-    elif source == Source.P2P:
-        values = [score.rho_p2p if score.rho_p2p is not None else -float("inf") for score in scores]
-    else:
-        raise ValueError("SLEEP has no source-specific quality scores")
-    return int(np.argmax(values))
+def select_with_quality_peers(
+    policy: SwarmBolaPolicy,
+    state: SwarmAbrState,
+    p2p_enabled: bool,
+    sleep_interval_s: float,
+    peers_for_quality: Callable[[int], list[PeerT]],
+    eta_for_quality: Callable[[int, list[PeerT]], float],
+) -> tuple[Decision, dict[int, list[PeerT]]]:
+    base_scores = policy.compute_scores(state)
+    peers_by_quality: dict[int, list[PeerT]] = {}
+    score_rows: list[ScoreBreakdown] = []
+    best_score = -float("inf")
+    best_quality = 0
+    best_source = Source.CDN
+    q_buffer_chunks = state.q_buffer_s / state.p_chunk_s
+
+    for score in base_scores:
+        rho_cdn = score.rho_cdn
+        rho_p2p = None
+        if rho_cdn is not None and rho_cdn > best_score:
+            best_score = rho_cdn
+            best_quality = score.quality_idx
+            best_source = Source.CDN
+
+        if p2p_enabled:
+            peers = peers_for_quality(score.quality_idx)
+            peers_by_quality[score.quality_idx] = peers
+            if peers and score.rho_p2p is not None:
+                eta = eta_for_quality(score.quality_idx, peers)
+                rho_p2p = (score.utility + state.w_incentive - q_buffer_chunks) / (
+                    score.chunk_size_bits * (1.0 + max(eta, 0.0))
+                )
+                if rho_p2p > best_score:
+                    best_score = rho_p2p
+                    best_quality = score.quality_idx
+                    best_source = Source.P2P
+
+        score_rows.append(
+            ScoreBreakdown(
+                quality_idx=score.quality_idx,
+                chunk_size_bits=score.chunk_size_bits,
+                utility=score.utility,
+                rho_cdn=rho_cdn,
+                rho_p2p=rho_p2p,
+            )
+        )
+
+    if best_score == -float("inf"):
+        return (
+            Decision(
+                quality_idx=best_quality,
+                source=Source.SLEEP,
+                sleep_s=sleep_interval_s,
+                score=best_score,
+                scores=tuple(score_rows),
+            ),
+            peers_by_quality,
+        )
+    return (
+        Decision(
+            quality_idx=best_quality,
+            source=best_source,
+            score=best_score,
+            scores=tuple(score_rows),
+        ),
+        peers_by_quality,
+    )

@@ -16,29 +16,35 @@ P3 新增 `swarm_abr/client/`，把 P1 的 `SwarmBolaPolicy`、`UcbPeerSelector`
 python -m pip install -e '.[dev]'
 ```
 
-单组多人 P2P smoke：
+单组多人 P2P loopback 运行：
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --stagger-s 4 --out-dir /tmp/swarm_p3_smoke
+swarm-client-loopback --clients 4 --chunks 8 --stagger-s 4 --out-dir /tmp/swarm_p3_loopback
 ```
 
 常用 P3 参数可直接从 CLI 注入：
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --micro-chunks 4 --ttl-s 30 --swarm-size 12 --base-deadline-s 2 --out-dir /tmp/swarm_p3_smoke
+swarm-client-loopback --clients 4 --chunks 8 --micro-chunks 4 --ttl-s 30 --swarm-size 12 --base-deadline-s 2 --out-dir /tmp/swarm_p3_loopback
 ```
 
-默认 Origin 和客户端使用同一套真实码率 ladder：`300,750,1200,1850,2850,4300 kbps`，按 4s chunk 生成实际字节大小。可用自定义 ladder 或真实 manifest 驱动 synthetic origin：
+这里的 `--ttl-s` 是本地 runner 启动的 Tracker chunk TTL；客户端启动时会从 Tracker `/config` 拉取 TTL，并用它配置本地 `ChunkStore`，standalone client 不再自己指定 TTL。
+
+默认 Origin 使用 `300,750,1200,1850,2850,4300 kbps` ladder 按 4s chunk 生成实际字节大小。可用自定义 ladder、真实 manifest 或 `.m4s` 目录配置 Origin；客户端不从本地目录或本地 CLI 推断 ladder，而是在启动时从 Origin `/manifest` 获取合法 bitrate ladder、chunk duration 和所有 chunk size。
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --bitrates-kbps 500,1000,2500 --out-dir /tmp/swarm_p3_custom_ladder
-swarm-client-smoke --clients 4 --chunks 8 --origin-manifest ./video_manifest.json --out-dir /tmp/swarm_p3_manifest
+swarm-client-loopback --clients 4 --chunks 8 --bitrates-kbps 500,1000,2500 --out-dir /tmp/swarm_p3_custom_ladder
+swarm-client-loopback --clients 4 --chunks 8 --origin-manifest ./video_manifest.json --out-dir /tmp/swarm_p3_manifest
+swarm-client-loopback --clients 4 --origin-m4s-root /home/zhr1502/project/fairness/pensieve/video_server --out-dir /tmp/swarm_p3_m4s
+swarm-client-loopback --clients 4 --origin-m4s-root /home/zhr1502/project/fairness/data/video_sizes --out-dir /tmp/swarm_p3_m4s_sizes
 ```
+
+`--origin-m4s-root` 会直接把 `videoN/1.m4s` 这类真实分片作为 Origin 字节源，并从 `Manifest.mpd` 或 `manifest.json` 推导 bitrate ladder、chunk duration 和 quality 目录顺序。Origin 启动时会缓存所有分片大小；客户端启动后拉取一次 `/manifest`，后续每个 chunk 决策直接使用服务端下发的 size 表。对 `.m4s` 目录不指定 `--chunks` 时，runner 会使用各质量目录共同可用的全部分片；显式指定 `--chunks N` 时才裁剪到 N 个。
 
 CDN-only 对照：
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --disable-p2p --out-dir /tmp/swarm_p3_cdn
+swarm-client-loopback --clients 4 --chunks 8 --disable-p2p --out-dir /tmp/swarm_p3_cdn
 ```
 
 CDN-only 与 Swarm-P2P 对比：
@@ -55,22 +61,62 @@ swarm-client-netns --dry-run
 
 连接已有 Tracker/Origin 的单客户端入口：
 
+更接近播放器的入口是 `swarm-player`：只需要一个 YAML 配置文件，身份由 Tracker `/join` 签发，TTL 由 Tracker `/config` 下发，bitrate ladder、chunk duration 和 chunk 数量由 Origin `/manifest` 下发。未写 `chunks` 时会播放 manifest 中全部 chunk。
+
+```yaml
+tracker_url: http://127.0.0.1:9000
+origin_url: http://127.0.0.1:9100
+out_dir: /tmp/swarm_player_0
+session_id: movie-a
+p2p_enabled: true
+upload_host: 127.0.0.1
+realtime: true
+log_level: info
+abr:
+  w_incentive: 6.0
+  base_deadline_s: 2.0
+  micro_chunks: 4
+  swarm_size: 12
+```
+
+```bash
+swarm-player --config ./player.yaml
+```
+
+`session_id` 可省略，默认使用 `default`；`client_id/token/chunks/bitrates/chunk_duration/ttl` 都不需要手工指定。
+
+`upload_host` 只表示本地上传服务的 bind 地址；可以设为 `0.0.0.0` 监听所有 IPv4 网卡。客户端注册到 Tracker 的 peer candidate 地址会自动根据到 Tracker 的本地出接口推导，不需要也不应该手工填写 `upload_advertise_host`。
+
+保留的低层 standalone 入口仍可用于 netns runner 或手工注入身份：
+
 ```bash
 swarm-client-standalone --session-id s --client-id client-0 --token token-0 --tracker-url http://127.0.0.1:9000 --origin-url http://127.0.0.1:9100 --out-dir /tmp/swarm_client_0
 ```
+
+已有 Tracker/Origin 可以用 `swarm-services` 一起启动；Tracker/Origin 事件会直接打印到 stdout：
+
+```bash
+swarm-services --host 127.0.0.1 --tracker-port 9000 --origin-port 9100 --ttl-s 30 --m4s-root /home/zhr1502/project/fairness/data/video_sizes
+```
+
+所有 P3 入口都支持 `--log-level debug|info|warning|error`。默认 `info` 会输出初始化参数、manifest/TTL、每次 ABR 决策、下载完成和 DDL fallback；`debug` 会额外输出 peer 查询、HTTP/chunk range、下载开始等高频细节。终端下日志会按 level 高亮。
 
 ## 客户端数据流
 
 `SwarmClient.run()` 的每个 chunk 决策点执行：
 
-1. 从 origin 调 `fetch_chunk_sizes()` 获取当前 chunk 的质量阶梯大小。
-2. 从 Tracker 调 `get_chunk_peers()` 查询持有当前 chunk/quality 的 peer。
-3. 用 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
-4. 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
-5. 若选择 CDN，调用 `fetch_chunk()` 拉完整 chunk。
-6. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size()` 并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。
-7. 若选择 SLEEP，只推进虚拟/真实时间并消耗 buffer，不产生下载 event。
-8. 下载完成后写入本地 TTL `ChunkStore`，调用 `register_chunk()`，生成 event 行。
+1. 启动时从 Tracker 调 `get_tracker_config()`，读取 Tracker TTL 并同步到本地 `ChunkStore`。
+2. 启动时从 Origin 调 `fetch_origin_manifest()`，获取合法 bitrate ladder、chunk duration 和 `chunk_sizes_bytes`。
+3. 启动本地 `UploadService`，自动推导可达 upload candidate，向 Tracker 注册。
+4. 注册成功后启动后台 heartbeat 线程，下载或 sleep 很久时也会持续续租 Tracker client record。
+5. 每个 chunk 决策时从本地缓存的 Origin manifest 取当前 chunk 的质量阶梯大小。
+6. 从 Tracker 调 `get_chunk_peers()` 查询持有当前 chunk/quality 的 peer。
+7. 用 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
+8. 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
+9. 若选择 CDN，调用 `fetch_chunk()` 拉完整 chunk。
+10. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size()` 并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。
+11. 若选择 SLEEP，只推进虚拟/真实时间并消耗 buffer，不产生下载 event。
+12. 下载完成后写入本地 TTL `ChunkStore`，调用 `register_chunk()`，生成 event 行；如果 Tracker 返回 404，客户端会 re-register 并重试一次 `register_chunk()`。
 
 P2P deadline 使用：
 
@@ -78,24 +124,26 @@ P2P deadline 使用：
 base_deadline_s * (1 + ln(1 + buffer_s))
 ```
 
-默认 smoke 使用虚拟时间推进，并按错峰顺序确定性执行客户端，避免测试和本机 smoke 被 `stagger_s` 拉长。`ClientConfig.realtime=True` 时 `_advance_time()` 会实际 sleep，runner 也会改用线程并发，可用于后续手动实验。
+默认 loopback 运行使用虚拟时间推进，并按错峰顺序确定性执行客户端，避免测试和本机 loopback 运行被 `stagger_s` 拉长。`ClientConfig.realtime=True` 时 `_advance_time()` 会实际 sleep，runner 也会改用线程并发，可用于后续手动实验。
 
-单个 `SwarmClient.run()` 默认结束后会关闭自己的上传服务。多人 `run_client_smoke()` 会让客户端下载完成后继续保留上传服务，直到整组运行结束再统一 `close()`，避免后续 peer 查询到刚下线的 chunk owner。
+单个 `SwarmClient.run()` 默认结束后会关闭自己的上传服务。多人 `run_loopback_clients()` 会让客户端下载完成后继续保留上传服务，直到整组运行结束再统一 `close()`，避免后续 peer 查询到刚下线的 chunk owner。
+
+后台 heartbeat 间隔按 Tracker 下发的 `client_timeout_s` 自动计算：`max(0.1, min(client_timeout_s / 3, 10.0))` 秒。若 heartbeat 本身遇到 404，客户端会 re-register 后继续运行；403 等鉴权错误仍会作为真实错误暴露。
 
 CLI 里可用 `--realtime` 打开真实 sleep：
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --stagger-s 4 --realtime --out-dir /tmp/swarm_p3_realtime
+swarm-client-loopback --clients 4 --chunks 8 --stagger-s 4 --realtime --out-dir /tmp/swarm_p3_realtime
 ```
 
 ## 输出文件
 
-`swarm-client-smoke` 输出目录包含：
+`swarm-client-loopback` 输出目录包含：
 
 - `events.csv`：chunk 级事件。
 - `metrics.csv`：client 级聚合指标。
-- `summary.json`：全局 QoE、offload、rebuffer、公平性汇总。
-- `plots/`：bitrate、buffer、QoE、offload、Jain 等时序图。
+- `summary.json`：全局 QoE、offload、rebuffer、DDL fallback 和 P2P success 汇总。
+- `plots/`：bitrate、buffer、QoE、offload 等时序图。
 
 `swarm-client-compare` 会额外输出：
 
@@ -157,7 +205,7 @@ swarm-client-netns --clients 4 --chunks 8 --disable-p2p --out-dir /tmp/swarm_p3_
 
 当前实现不再使用 `flock` 锁。dry-run 会打印将要执行的 `ip netns`、`tc qdisc`、`swarm-tracker`、`swarm-origin` 和 `swarm-client-standalone` 命令，以及可复制的清理脚本。
 
-真实执行时 runner 会先创建 namespace/veth/bridge/tc，再用子进程同时托管 `swarm-tracker` 与 `swarm-origin`。随后它会先在 `abr-server` 内探测 Tracker `/healthz` 与 Origin `/sizes`，再从第一个 client namespace 里探测同一组 URL，确认 `10.88.0.1` 对客户端可达后才启动所有 `swarm-client-standalone`。因此 Tracker/Origin 作为长驻 server 不会阻塞后续客户端启动，也不会在服务尚未 ready 时提前启动 client。client 命令默认带 `--realtime`，真实使用 `stagger_s` 错峰启动；如需只构造非实时命令，可加 `--no-client-realtime`。
+真实执行时 runner 会先创建 namespace/veth/bridge/tc，再用子进程同时托管 `swarm-tracker` 与 `swarm-origin`。随后它会先在 `abr-server` 内探测 Tracker `/healthz` 与 Origin `/manifest`，再从第一个 client namespace 里探测同一组 URL，确认 `10.88.0.1` 对客户端可达后才启动所有 `swarm-client-standalone`。因此 Tracker/Origin 作为长驻 server 不会阻塞后续客户端启动，也不会在服务尚未 ready 时提前启动 client。client 命令默认带 `--realtime`，真实使用 `stagger_s` 错峰启动；如需只构造非实时命令，可加 `--no-client-realtime`。
 
 如果 readiness 阶段报 `did not become reachable inside abr-server`，说明 Tracker/Origin 进程或 server namespace 内监听有问题，可以先看 `--out-dir/logs/tracker.stderr.log` 和 `origin.stderr.log`。
 
@@ -209,11 +257,12 @@ sudo swarm-client-netns --cleanup-only --clients 4 --out-dir /tmp/swarm_p3_netns
 swarm-client-netns --dry-run --clients 8 --chunks 20 --client-upload-mbit 3 --client-delay-ms 30 --client-loss-pct 2.0 --cdn-egress-mbit 80 --out-dir /tmp/swarm_p3_netns_unstable_upload
 ```
 
-netns/tc 也支持相同的 ladder 参数，dry-run 会同时把 ladder 传给 `swarm-origin` 和每个 `swarm-client-standalone`：
+netns/tc 也支持相同的 Origin ladder 参数。dry-run 会把 ladder/manifest/m4s-root 传给 `swarm-origin`；客户端不会收到本地 ladder 参数，而是运行时从 Origin `/manifest` 获取：
 
 ```bash
 swarm-client-netns --dry-run --clients 4 --chunks 8 --bitrates-kbps 500,1000,2500 --cdn-egress-mbit 30
 swarm-client-netns --dry-run --clients 4 --chunks 8 --origin-manifest ./video_manifest.json --cdn-egress-mbit 30
+swarm-client-netns --dry-run --clients 4 --origin-m4s-root /home/zhr1502/project/fairness/data/video_sizes --cdn-egress-mbit 30
 ```
 
 P3 自动化验收不修改系统网络，不创建 netns，不调用 `tc qdisc`。

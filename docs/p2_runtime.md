@@ -1,14 +1,14 @@
 # P2 真实传输运行说明
 
-本文档说明当前 P2 实现的能力、测试方式和手动运行方式。P2 代码位于 `swarm_abr/net/`，覆盖 Tracker、TCP-Direct 可靠传输、上传服务、连接池、micro-chunk 协议、DDL timeout 和 CDN origin 兜底。
+本文档说明当前 P2 实现的能力、测试方式和手动运行方式。P2 代码位于 `swarm_abr/net/`，覆盖 Tracker、TCP-Direct 可靠传输、上传服务、micro-chunk 协议、DDL timeout 和 CDN origin 兜底。
 
 ## 当前能力
 
-- Tracker：HTTP JSON 服务，支持客户端注册、heartbeat、swarm 查询、chunk TTL 注册表和 chunk owner 查询。
+- Tracker：HTTP JSON 服务，支持客户端注册、heartbeat、playhead swarm 查询、chunk TTL 注册表和 chunk owner 查询。当前下载主链路使用 chunk owner 查询。运行入口会启动后台 expirer，按 `ttl_s` 清理过期 chunk，并按 `client_timeout_s` 主动清理没有 heartbeat 的客户端及其 chunk 记录。
 - Candidate：默认支持 host IPv4/IPv6；P2 主线使用直连 TCP，UDP punching 仅保留空实现。
 - TCP-Direct：用可靠有序 TCP 连接传输 micro-chunk，消息使用 4-byte 长度前缀分帧。
 - UploadService：客户端侧上传服务，按 TTL 缓存提供 chunk 的 micro 切片。
-- PeerConnectionPool：维护 peer 信息和可复用 TCP 长连接，记录 RTT/吞吐/失败统计。
+- Micro-fetch：对当前 chunk 的候选 peer 并发发起 TCP request；失败或 deadline 超时的 micro range 从 Origin 补齐。
 - Origin：轻量 HTTP origin server，作为 CDN fallback 字节来源。
 - DDL：TCP request 使用 deadline timeout；超时抛出 `DdlTimeout`，上层可转 CDN 补齐。
 
@@ -26,35 +26,6 @@ python -m pytest -q
 python -m pytest tests/test_net_*.py -q
 ```
 
-本机 P2 smoke：
-
-```bash
-swarm-p2-smoke
-```
-
-等价模块入口：
-
-```bash
-python -m swarm_abr.net.run_p2_smoke
-```
-
-smoke 会在 loopback 上启动一个 origin、一个 tracker、两个 UploadService。客户端 A 从 origin 取得 chunk 并注册到 tracker，客户端 B 通过 tracker 找到 A，再用 TCP-Direct 拉取一个 micro-chunk，并校验 P2P micro bytes 与 origin bytes 一致。
-
-成功输出示例：
-
-```json
-{
-  "ok": true,
-  "tracker": "http://127.0.0.1:33845",
-  "origin": "http://127.0.0.1:46309",
-  "p2p_peer": "A",
-  "micro_bytes": 2048,
-  "assembled_p2p_bytes": 2048,
-  "assembled_cdn_bytes": 6144,
-  "origin_bytes": 8192
-}
-```
-
 ## 手动启动组件
 
 启动 Tracker：
@@ -63,17 +34,36 @@ smoke 会在 loopback 上启动一个 origin、一个 tracker、两个 UploadSer
 swarm-tracker --host 127.0.0.1 --port 9000 --ttl-s 30
 ```
 
+Tracker/Origin 会把人类可读事件日志直接打印到 stdout，格式类似 `12:34:56 [INFO] tracker_start | port=9000`；终端下只会高亮 level 标签。如需更细的 HTTP/chunk 事件，可加 `--log-level debug`；如需落盘，可用 shell 重定向。
+
+`swarm-tracker` 默认每 1 秒主动执行一次过期清理。可用 `--client-timeout-s` 调整没有 heartbeat 的客户端多久后下线，用 `--expire-interval-s` 调整后台清理频率：
+
+```bash
+swarm-tracker --host 127.0.0.1 --port 9000 --ttl-s 30 --client-timeout-s 15 --expire-interval-s 0.5
+```
+
 启动 synthetic origin：
 
 ```bash
 swarm-origin --host 127.0.0.1 --port 9100 --chunks 8 --qualities 3
 ```
 
-默认 synthetic origin 会按包内码率阶梯 `300,750,1200,1850,2850,4300 kbps` 和 4s chunk 生成真实字节大小；例如最高档约 `2.15 MB/chunk`。可用自定义 ladder 或 manifest 替换：
+默认 synthetic origin 会按包内码率阶梯 `300,750,1200,1850,2850,4300 kbps` 和 4s chunk 生成真实字节大小；例如最高档约 `2.15 MB/chunk`。可用自定义 ladder、manifest 或真实 `.m4s` 分片目录替换：
 
 ```bash
 swarm-origin --host 127.0.0.1 --port 9100 --chunks 8 --bitrates-kbps 500,1000,2500 --chunk-duration-s 4
 swarm-origin --host 127.0.0.1 --port 9100 --chunks 8 --manifest ./video_manifest.json
+swarm-origin --host 127.0.0.1 --port 9100 --m4s-root /home/zhr1502/project/fairness/pensieve/video_server
+swarm-origin --host 127.0.0.1 --port 9100 --m4s-root /home/zhr1502/project/fairness/data/video_sizes
+```
+
+`.m4s` 目录需形如 `Manifest.mpd` 或 `manifest.json` 加 `videoN/1.m4s`、`videoN/2.m4s`。Origin 启动时会一次性扫描分片路径和大小，后续 `/sizes` 查询直接读取内存中的 size 表，不重复 `stat()`。使用 `--m4s-root` 且不指定 `--chunks` 时，Origin 会暴露各质量目录中共同可用的全部 numeric `.m4s` 分片；显式指定 `--chunks N` 时才裁剪到 N 个。
+
+也可以用一个脚本同步启动和关闭 Tracker + Origin；Ctrl+C 会依次 shutdown 两个服务：
+
+```bash
+swarm-services --host 127.0.0.1 --tracker-port 9000 --origin-port 9100 --ttl-s 30 --chunks 8
+swarm-services --host 127.0.0.1 --tracker-port 9000 --origin-port 9100 --ttl-s 30 --client-timeout-s 15 --expire-interval-s 0.5 --chunks 8 --log-level debug
 ```
 
 检查 Tracker 健康：
@@ -82,13 +72,19 @@ swarm-origin --host 127.0.0.1 --port 9100 --chunks 8 --manifest ./video_manifest
 curl http://127.0.0.1:9000/healthz
 ```
 
+读取 Tracker 下发给客户端的运行配置：
+
+```bash
+curl http://127.0.0.1:9000/config
+```
+
 获取 origin chunk：
 
 ```bash
 curl 'http://127.0.0.1:9100/chunk?chunk_id=0&quality_idx=0' --output /tmp/chunk-0-q0.bin
 ```
 
-当前没有完整交互式 Python client CLI；端到端真实客户端属于 P3。P2 的可运行端到端入口是 `swarm-p2-smoke`，它覆盖 Tracker + UploadService + TCP-Direct + Origin 的最小闭环。
+P2 的 Tracker + UploadService + TCP-Direct + Origin 最小闭环由自动化测试覆盖。端到端 Python 客户端入口在 P3，可连接上面的 `swarm-services`。
 
 ## Tracker HTTP API
 
@@ -132,13 +128,13 @@ POST /chunks
 }
 ```
 
-查询播放进度接近的 swarm peers：
+查询播放进度接近的 swarm peers。该接口保留为候选发现预留能力，当前 Python client 主链路不调用它：
 
 ```http
 GET /swarm?session_id=demo&client_id=A&token=secret-a&limit=20
 ```
 
-查询持有某个 chunk 的 peers：
+查询持有某个 chunk 的 peers。当前 Python client 通过该接口获得带 host candidates 的 `PeerInfo`，再直接发起 P2P micro-chunk 请求：
 
 ```http
 GET /chunk_peers?session_id=demo&client_id=B&token=secret-b&chunk_id=3&quality_idx=1

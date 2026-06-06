@@ -16,7 +16,7 @@ class SwarmAbrConfig:
     p_chunk_s: float = CHUNK_DURATION_S
     w_incentive: float = 3.0
     beta: float = 1.0
-    eta_penalty: float = 0.0
+    eta_penalty: float = 3.0
     base_deadline_s: float = 0.8
     micro_chunks: int = 4
     ttl_s: float = 30.0

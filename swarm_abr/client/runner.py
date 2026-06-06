@@ -21,9 +21,11 @@ from swarm_abr.plotting import plot_timeseries
 class LocalRuntime:
     tracker: ThreadingHTTPServer
     tracker_thread: threading.Thread
+    tracker_state: TrackerState
     origin: OriginServer
     bitrates_kbps: list[int]
     chunk_duration_s: float
+    chunks: int
 
     @property
     def tracker_url(self) -> str:
@@ -36,6 +38,7 @@ class LocalRuntime:
 
     def stop(self) -> None:
         self.tracker.shutdown()
+        self.tracker_state.stop_expirer()
         self.tracker.server_close()
         self.tracker_thread.join(timeout=2.0)
         self.origin.stop()
@@ -43,13 +46,16 @@ class LocalRuntime:
 
 def start_local_runtime(
     host: str,
-    chunks: int,
+    chunks: int | None,
     qualities: int | None,
     ttl_s: float,
+    client_timeout_s: float = 60.0,
     base_size: int | None = None,
     bitrates_kbps: list[int] | tuple[int, ...] | None = None,
     chunk_duration_s: float = SwarmAbrConfig.p_chunk_s,
     origin_manifest: Path | None = None,
+    origin_m4s_root: Path | None = None,
+    expire_interval_s: float = 1.0,
 ) -> LocalRuntime:
     store, manifest_model = build_origin_store(
         num_chunks=chunks,
@@ -58,51 +64,66 @@ def start_local_runtime(
         bitrates_kbps=bitrates_kbps,
         chunk_duration_s=chunk_duration_s,
         manifest=origin_manifest,
+        m4s_root=origin_m4s_root,
     )
     origin = OriginServer(store, host=host, port=0)
     origin.start()
-    tracker = ThreadingHTTPServer((host, 0), create_tracker_app(TrackerState(ttl_s=ttl_s)))
+    tracker_state = TrackerState(ttl_s=ttl_s, client_timeout_s=client_timeout_s)
+    tracker = ThreadingHTTPServer((host, 0), create_tracker_app(tracker_state))
     tracker_thread = threading.Thread(target=tracker.serve_forever, daemon=True)
+    tracker_state.start_expirer(expire_interval_s)
     tracker_thread.start()
     return LocalRuntime(
         tracker=tracker,
         tracker_thread=tracker_thread,
+        tracker_state=tracker_state,
         origin=origin,
         bitrates_kbps=manifest_model.bitrates_kbps,
         chunk_duration_s=manifest_model.chunk_duration_s,
+        chunks=len(manifest_model.chunk_sizes_bytes),
     )
 
 
-def run_client_smoke(
+def run_loopback_clients(
     clients: int = 4,
-    chunks: int = 8,
+    chunks: int | None = None,
     stagger_s: float = 4.0,
-    out_dir: Path = Path("results/client_smoke"),
+    out_dir: Path = Path("results/client_loopback"),
     p2p_enabled: bool = True,
     host: str = "127.0.0.1",
     abr_config: SwarmAbrConfig | None = None,
     realtime: bool = False,
     bitrates_kbps: list[int] | tuple[int, ...] | None = None,
     origin_manifest: Path | None = None,
+    origin_m4s_root: Path | None = None,
     origin_base_size: int | None = None,
+    log_level: str = "info",
 ) -> ClientRunResult:
     if clients <= 0:
         raise ValueError("clients must be positive")
-    if chunks <= 0:
+    if chunks is not None and chunks <= 0:
         raise ValueError("chunks must be positive")
     config = abr_config or SwarmAbrConfig(w_incentive=6.0, mab_initial_rate_mbps=5.0, base_deadline_s=2.0)
     requested_bitrates = list(bitrates_kbps or VIDEO_BITRATES_KBPS)
+    origin_uses_m4s = origin_m4s_root is not None or (origin_manifest is not None and origin_manifest.is_dir())
+    origin_bitrates = None
+    if origin_base_size is None and not origin_uses_m4s:
+        origin_bitrates = requested_bitrates
+    elif bitrates_kbps is not None:
+        origin_bitrates = requested_bitrates
     runtime = start_local_runtime(
         host,
         chunks,
         qualities=len(requested_bitrates) if bitrates_kbps is not None else None,
         ttl_s=config.ttl_s,
         base_size=origin_base_size,
-        bitrates_kbps=requested_bitrates if origin_base_size is None else None,
+        bitrates_kbps=origin_bitrates,
         chunk_duration_s=config.p_chunk_s,
         origin_manifest=origin_manifest,
+        origin_m4s_root=origin_m4s_root,
     )
     bitrates = runtime.bitrates_kbps
+    effective_chunks = runtime.chunks
     client_config_model = SwarmAbrConfig.from_mapping({**config.to_dict(), "p_chunk_s": runtime.chunk_duration_s})
     event_frames: list[pd.DataFrame] = []
     live_clients: list[SwarmClient] = []
@@ -113,19 +134,19 @@ def run_client_smoke(
         try:
             client = SwarmClient(
                 ClientConfig(
-                    session_id="client-smoke",
+                    session_id="client-loopback",
                     client_id=f"client-{idx}",
                     token=f"token-{idx}",
                     tracker_url=runtime.tracker_url,
                     origin_url=runtime.origin_url,
-                    chunks=chunks,
+                    chunks=effective_chunks,
                     start_delay_s=idx * stagger_s,
                     p2p_enabled=p2p_enabled,
                     upload_host=host,
                     chunk_duration_s=runtime.chunk_duration_s,
-                    bitrates_kbps=tuple(bitrates),
                     realtime=realtime,
                     stop_upload_on_finish=False,
+                    log_level=log_level,
                 ),
                 abr_config=client_config_model,
             )
@@ -155,7 +176,7 @@ def run_client_smoke(
             client.close()
         runtime.stop()
     if errors:
-        raise RuntimeError(f"client smoke failed: {errors[0]}") from errors[0]
+        raise RuntimeError(f"loopback client run failed: {errors[0]}") from errors[0]
     events = pd.concat(event_frames, ignore_index=True).sort_values(["timestamp_s", "client_id", "chunk_id"])
     metrics, summary = write_outputs(events, out_dir)
     plot_timeseries(events, out_dir / "plots")
@@ -165,21 +186,23 @@ def run_client_smoke(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run local end-to-end Swarm-ABR Python clients.")
     parser.add_argument("--clients", type=int, default=4)
-    parser.add_argument("--chunks", type=int, default=8)
+    parser.add_argument("--chunks", type=int, help="number of chunks to run; defaults to origin manifest length or 8 synthetic chunks")
     parser.add_argument("--stagger-s", type=float, default=4.0)
-    parser.add_argument("--out-dir", type=Path, default=Path("results/client_smoke"))
+    parser.add_argument("--out-dir", type=Path, default=Path("results/client_loopback"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--disable-p2p", action="store_true")
     parser.add_argument("--w-incentive", type=float, default=6.0)
     parser.add_argument("--base-deadline-s", type=float, default=2.0)
     parser.add_argument("--micro-chunks", type=int, default=SwarmAbrConfig.micro_chunks)
-    parser.add_argument("--ttl-s", type=float, default=SwarmAbrConfig.ttl_s)
+    parser.add_argument("--ttl-s", type=float, default=SwarmAbrConfig.ttl_s, help="tracker chunk TTL advertised to clients")
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
     parser.add_argument("--bitrates-kbps", help="Comma-separated bitrate ladder for client labels and origin sizes.")
     parser.add_argument("--origin-manifest", type=Path, help="JSON/YAML/DASH/HLS manifest for synthetic origin sizes.")
+    parser.add_argument("--origin-m4s-root", type=Path, help="Directory containing Manifest.mpd/manifest.json and video*/N.m4s.")
     parser.add_argument("--origin-base-size", type=int, help="Use old linear synthetic origin sizes instead of bitrate sizing.")
     parser.add_argument("--realtime", action="store_true", help="Apply real sleeps for start delay and SLEEP decisions.")
+    parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], default="info")
     return parser
 
 
@@ -195,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         p2p_enabled=not args.disable_p2p,
     )
     bitrates = parse_bitrates_kbps(args.bitrates_kbps) if args.bitrates_kbps else None
-    result = run_client_smoke(
+    result = run_loopback_clients(
         clients=args.clients,
         chunks=args.chunks,
         stagger_s=args.stagger_s,
@@ -206,14 +229,17 @@ def main(argv: list[str] | None = None) -> int:
         realtime=args.realtime,
         bitrates_kbps=bitrates,
         origin_manifest=args.origin_manifest,
+        origin_m4s_root=args.origin_m4s_root,
         origin_base_size=args.origin_base_size,
+        log_level=args.log_level,
     )
+    effective_chunks = int(result.events["chunk_id"].max() + 1) if not result.events.empty else 0
     print(
         pd.DataFrame(
             [
                 {
                     "clients": args.clients,
-                    "chunks": args.chunks,
+                    "chunks": effective_chunks,
                     "p2p_enabled": not args.disable_p2p,
                     "offload_ratio": result.summary.get("offload_ratio"),
                     "qoe": result.summary.get("qoe"),

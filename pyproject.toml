@@ -19,12 +19,13 @@ dev = [
 [project.scripts]
 swarm-offload-study = "swarm_abr.sim.run_offload_study:main"
 swarm-origin = "swarm_abr.net.origin:main"
-swarm-p2-smoke = "swarm_abr.net.run_p2_smoke:main"
 swarm-tracker = "swarm_abr.net.tracker:main"
-swarm-client-smoke = "swarm_abr.client.runner:main"
+swarm-services = "swarm_abr.net.run_services:main"
+swarm-client-loopback = "swarm_abr.client.runner:main"
 swarm-client-compare = "swarm_abr.client.compare:main"
 swarm-client-netns = "swarm_abr.client.runner_netns:main"
 swarm-client-standalone = "swarm_abr.client.standalone:main"
+swarm-player = "swarm_abr.client.player:main"
 swarm-p4-eval = "swarm_abr.eval.run_eval:main"
 
 [tool.uv]

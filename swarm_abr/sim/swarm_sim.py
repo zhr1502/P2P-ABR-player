@@ -9,9 +9,9 @@ import pandas as pd
 
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.metrics import quality_reward, summarize_events
-from swarm_abr.model import ChunkResult, Decision, MicroChunkResult, ScoreBreakdown, Source, SwarmAbrState
+from swarm_abr.model import ChunkResult, Decision, MicroChunkResult, Source, SwarmAbrState
 from swarm_abr.peers import UcbPeerSelector
-from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy
+from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy, select_with_quality_peers
 from swarm_abr.sim.workloads import SwarmWorkload
 
 
@@ -368,74 +368,30 @@ class SwarmSimulator:
         state: SwarmAbrState,
         timestamp_s: float,
     ) -> tuple[Decision, dict[int, list[int]]]:
-        base_scores = self.policy.compute_scores(state)
         mab = self._mab(client)
-        peers_by_quality: dict[int, list[int]] = {}
-        score_rows: list[ScoreBreakdown] = []
-        best_score = -float("inf")
-        best_quality = 0
-        best_source = Source.CDN
 
-        for score in base_scores:
-            rho_cdn = score.rho_cdn
-            rho_p2p = None
-            if rho_cdn is not None and rho_cdn > best_score:
-                best_score = rho_cdn
-                best_quality = score.quality_idx
-                best_source = Source.CDN
+        def peers_for_quality(quality_idx: int) -> list[int]:
+            peers = self._eligible_peers(client, state.chunk_id, quality_idx, timestamp_s)
+            for peer_id in peers:
+                mab.add_peer(peer_id)
+            return peers
 
-            if self.config.p2p_enabled:
-                peers = self._eligible_peers(client, state.chunk_id, score.quality_idx, timestamp_s)
-                peers_by_quality[score.quality_idx] = peers
-                for peer_id in peers:
-                    mab.add_peer(peer_id)
-                if peers and score.rho_p2p is not None:
-                    target_mbps = state.bitrate_mbps(score.quality_idx)
-                    q_buffer_chunks = state.q_buffer_s / state.p_chunk_s
-                    eta = mab.eta_global(
-                        target_bitrate_mbps=target_mbps,
-                        top_n=self.config.micro_chunks,
-                        beta=self.config.beta,
-                        penalty=self.config.eta_penalty,
-                        candidates=peers,
-                    )
-                    rho_p2p = (score.utility + state.w_incentive - q_buffer_chunks) / (
-                        score.chunk_size_bits * (1.0 + max(eta, 0.0))
-                    )
-                    if rho_p2p > best_score:
-                        best_score = rho_p2p
-                        best_quality = score.quality_idx
-                        best_source = Source.P2P
-
-            score_rows.append(
-                ScoreBreakdown(
-                    quality_idx=score.quality_idx,
-                    chunk_size_bits=score.chunk_size_bits,
-                    utility=score.utility,
-                    rho_cdn=rho_cdn,
-                    rho_p2p=rho_p2p,
-                )
+        def eta_for_quality(quality_idx: int, peers: list[int]) -> float:
+            return mab.eta_global(
+                target_bitrate_mbps=state.bitrate_mbps(quality_idx),
+                top_n=self.config.micro_chunks,
+                beta=self.config.beta,
+                penalty=self.config.eta_penalty,
+                candidates=peers,
             )
 
-        if best_score == -float("inf"):
-            return (
-                Decision(
-                    quality_idx=best_quality,
-                    source=Source.SLEEP,
-                    sleep_s=self.config.sleep_interval_s,
-                    score=best_score,
-                    scores=tuple(score_rows),
-                ),
-                peers_by_quality,
-            )
-        return (
-            Decision(
-                quality_idx=best_quality,
-                source=best_source,
-                score=best_score,
-                scores=tuple(score_rows),
-            ),
-            peers_by_quality,
+        return select_with_quality_peers(
+            self.policy,
+            state,
+            p2p_enabled=self.config.p2p_enabled,
+            sleep_interval_s=self.config.sleep_interval_s,
+            peers_for_quality=peers_for_quality,
+            eta_for_quality=eta_for_quality,
         )
 
     def _mab(self, client: ClientRuntime) -> UcbPeerSelector:

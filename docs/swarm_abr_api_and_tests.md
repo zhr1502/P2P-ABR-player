@@ -4,7 +4,7 @@
 
 ## 总览
 
-`swarm_abr/` 是一个独立的顶层 Python 包，当前覆盖 `PLAN.md` 中的 P0 共享模型、P1 纯仿真算法核心、P2 本机 Tracker/TCP/Origin 传输基础、P3 Python 客户端集成，以及 P4 评估报告生成层。它不在运行期 import `fairness/abr_fairness`，只把 fairness 里的 BOLA/QoE/Jain 等口径作为参考后重新实现。
+`swarm_abr/` 是一个独立的顶层 Python 包，当前覆盖 `PLAN.md` 中的 P0 共享模型、P1 纯仿真算法核心、P2 本机 Tracker/TCP/Origin 传输基础、P3 Python 客户端集成，以及 P4 评估报告生成层。它不在运行期 import `fairness/abr_fairness`，只把 fairness 里的 BOLA/QoE 等口径作为参考后重新实现。
 
 当前实现包含四个核心层次：
 
@@ -14,7 +14,7 @@
 - 真实传输基础层：提供 P2 的 Tracker、TCP-Direct、上传服务、连接池和 origin。
 - Python 客户端集成：把 P1 Scheduler/MAB 与 P2 Tracker/TCP/Origin 串成 loopback 上的真实 socket 下载流程。
 - P4 评估层：消费 CDN-only 与 Swarm-P2P 输出，生成 summary CSV 与 Markdown 报告。
-- 指标与输出：统计 QoE、offload、Jain、公平性和实验 CSV/图。
+- 指标与输出：统计 QoE、offload、rebuffer、DDL fallback 和实验 CSV/图。
 
 ## 核心数据流
 
@@ -45,7 +45,8 @@ P3 Python 客户端链路如下：
 ```text
 SwarmClient.run()
   -> tracker_api.register_client()
-  -> 每个 chunk: fetch_chunk_sizes() + tracker_api.get_chunk_peers()
+  -> 启动时: fetch_origin_manifest()
+  -> 每个 chunk: manifest chunk sizes + tracker_api.get_chunk_peers()
   -> UcbPeerSelector.eta_global()
   -> SwarmAbrState
   -> SwarmBolaPolicy.select()
@@ -231,7 +232,7 @@ CLI 注入接口：
 
 - 快速构造错峰加入的 swarm workload。
 - 常用参数包括 `num_clients`、`num_chunks`、`stagger_s`、`cdn_capacity_mbps`、`peer_upload_mbps`、`slow_peer_ids`、`seed`。
-- 测试和 smoke study 当前都使用这个入口。
+- 测试和 快速 study 当前都使用这个入口。
 
 `SwarmSimulator`
 
@@ -268,17 +269,14 @@ CLI 注入接口：
 - 计算 `p2p_bytes / (cdn_bytes + p2p_bytes)`。
 - 总字节为 0 时返回 0。
 
-`summarize_results(results)`
-
-- 输入 `ChunkResult` 序列，输出总 chunk 数、CDN/P2P 字节、offload、DDL fallback rate、P2P success rate、QoE 和总 rebuffer。
-
-`summarize_events(events, fairness_window_s=20.0)`
+`summarize_events(events)`
 
 - 输入事件 DataFrame 或 dict iterable。
 - 输出 `(client_metrics, summary)`。
-- `summary` 包含全局 offload、QoE、rebuffer、Jain bitrate、Jain QoE、滑动 Jain 均值等。
+- `summary` 包含全局 offload、QoE、rebuffer、DDL fallback、P2P success 等。
+- 这是当前公开汇总入口；仿真端和真实客户端都先产出事件表，再复用该函数。
 
-`write_outputs(events, out_dir, fairness_window_s=20.0)`
+`write_outputs(events, out_dir)`
 
 - 写出 `events.csv`、`metrics.csv` 和 `summary.json`。
 - 返回 `(metrics, summary)`，供实验入口继续绘图或汇总。
@@ -290,13 +288,13 @@ P2 网络层位于 `swarm_abr/net/`，详细运行方法见 `docs/p2_runtime.md`
 主要类与接口：
 
 - `Candidate`, `PeerInfo`, `ChunkKey`：Tracker 与 transport 共用的 peer/candidate/chunk 数据模型。
-- `TrackerState`：内存态 Tracker，提供 `register()`、`heartbeat()`、`register_chunk()`、`swarm()`、`chunk_peers()`。
+- `TrackerState`：内存态 Tracker，提供 `join()`、`register()`、`heartbeat()`、`register_chunk()`、`swarm()`、`chunk_peers()`、`expire()`、`start_expirer()`、`stop_expirer()`。`join()` 为播放器式客户端签发 `session_id/client_id/token`；运行入口会调用 `start_expirer()` 启动后台清理循环；`ttl_s` 控制 chunk 记录过期，`client_timeout_s` 控制没有 heartbeat 的客户端过期，客户端过期时会同步删除其拥有的 chunk 记录。
 - `create_tracker_app(state)`：把 `TrackerState` 包装为 HTTP JSON handler。
 - `ChunkStore`：TTL chunk 缓存，提供 `put()`、`get()`、`micro()`、`manifest()`。
-- `UploadService`：客户端侧 TCP 上传服务，提供 `start()`、`stop()`、`candidate()`。
-- `TcpDirectTransport`：可靠 TCP 请求器，提供 `connect()`、`ping()`、`request()`。
-- `PeerConnectionPool`：peer 长连接池，提供 `update_peers()`、`connectivity_check()`、`request()`、`close_all()`。
-- `OriginServer`、`build_origin_store()`、`load_origin_manifest()`、`fetch_chunk()`、`fetch_chunk_range()`、`fetch_chunk_sizes()`：轻量 CDN origin、按码率/manifest 构造真实 chunk bytes、整 chunk 拉取、字节范围拉取和质量阶梯大小查询。
+- `UploadService`：客户端侧 TCP 上传服务，提供 `start()`、`stop()`、`candidate()`、`candidate_for_host()`；真实 `SwarmClient` 会把 bind 地址和注册给 Tracker 的 candidate 地址分开处理。
+- `upload_candidate_for_url()`：根据客户端到 Tracker/Origin URL 的本地出接口自动推导 peer 应该连接的 upload candidate 地址，避免把 `0.0.0.0` 这类 bind-only 地址注册给 Tracker。
+- `TcpDirectTransport`：可靠 TCP 请求器，提供 `connect()`、`request()`。
+- `OriginServer`、`build_origin_store()`、`m4s_origin_store()`、`load_origin_manifest()`、`fetch_origin_manifest()`、`fetch_chunk()`、`fetch_chunk_range()`、`fetch_chunk_sizes()`：轻量 CDN origin、按码率/manifest 构造 synthetic chunk bytes，或从 `Manifest.mpd`/`manifest.json` + `videoN/*.m4s` 目录读取真实分片；启动时缓存真实分片 size 表，并通过 `/manifest` 向客户端下发合法 bitrate ladder、chunk duration 和所有 chunk size；整 chunk/range 拉取仍走统一 `/chunk` 接口。`.m4s` 输入未指定 chunk 数时会暴露各质量目录共同可用的全部 numeric 分片。
 - `fetch_chunk_via_peers()`：并发请求 micro-chunk，失败/超时部分从 origin 回退补齐并拼回完整 chunk。
 - `fetch_chunk_via_peers_with_size()`：P3 使用的 micro-fetch 入口；调用方已经知道 chunk size 时，不需要先整块下载 origin，只在 fallback micro 范围内拉 CDN。
 - `create_transport(config)`：按 `SwarmAbrConfig.transport_mode` 创建 TCP transport 或 UDP 预留 transport。
@@ -310,13 +308,13 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
 
 - 单个 Python 客户端的运行配置。
 - 关键字段：
-  - `session_id`, `client_id`, `token`：Tracker 会话、身份和鉴权 token。
+  - `session_id`, `client_id`, `token`：Tracker 会话、身份和鉴权 token；播放器式入口会先调 Tracker `/join` 自动生成这些字段。
   - `tracker_url`, `origin_url`：本次运行使用的 Tracker 与 synthetic origin。
-  - `chunks`, `start_delay_s`：下载 chunk 数和错峰启动时间。
+  - `chunks`, `start_delay_s`：下载 chunk 数和错峰启动时间；`chunks=None` 表示使用 Origin manifest 暴露的全部 chunk。
   - `p2p_enabled`：关闭时使用 CDN-only policy，offload 应为 0。
-  - `upload_host`, `upload_port`：本地 `UploadService` 监听地址；端口为 0 时自动分配。
-  - `chunk_duration_s`, `bitrates_kbps`：视频时间尺度和码率标签。
-  - `realtime`：为真时 `_advance_time()` 会实际 sleep；默认测试和 smoke 使用虚拟时间以保持快速。
+  - `upload_host`, `upload_port`：本地 `UploadService` 监听地址；端口为 0 时自动分配。`upload_host` 可用 `0.0.0.0` 监听所有网卡；注册给 Tracker 的 candidate 地址由客户端自动推导，不暴露 `upload_advertise_host` 配置。
+  - `chunk_duration_s`, `bitrates_kbps`：本地 fallback 默认值；真实运行时客户端会用 Origin `/manifest` 下发的 chunk duration 和 bitrate ladder 覆盖。
+  - `realtime`：为真时 `_advance_time()` 会实际 sleep；默认测试和 loopback 运行使用虚拟时间以保持快速。
   - `stop_upload_on_finish`：默认单客户端运行结束即关闭上传服务；多人 runner 会临时关闭该行为，让已完成客户端继续服务后续 peer。
 
 `SwarmClient`
@@ -330,16 +328,18 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
 - 关键接口：
   - `run() -> pandas.DataFrame`：启动上传服务、注册 Tracker、逐 chunk 决策和下载，返回该客户端的 chunk event 表。
   - `close() -> None`：关闭本地上传服务；runner 在整组结束时统一调用。
-  - `playhead_s`：按 `chunk_id * chunk_duration_s - buffer_s` 估计播放进度。
+  - `playhead_s`：按 Origin manifest 中的 `chunk_duration_s` 估计 `chunk_id * chunk_duration_s - buffer_s`。
 - 每个 chunk 的关键行为：
-  - `fetch_chunk_sizes()` 从 origin 获取质量阶梯大小。
+  - 启动时 `fetch_origin_manifest()` 从 origin 获取合法 bitrate ladder、chunk duration 和所有 chunk size。
+  - 注册 Tracker 后启动后台 heartbeat，按 `client_timeout_s` 自动续租，避免长时间下载或 sleep 导致 Tracker 主动 expire 当前 client。
+  - 每个 chunk 决策时从已缓存的 Origin manifest 取质量阶梯大小。
   - `get_chunk_peers()` 查询当前 chunk/quality 的 peer。
   - `UcbPeerSelector.eta_global()` 计算 P2P 风险膨胀系数。
   - 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
   - `Source.CDN` 用 `fetch_chunk()` 拉 origin。
   - `Source.P2P` 用 `fetch_chunk_via_peers_with_size()` 并发拉 micro-chunk，失败或 deadline 超时的片段走 CDN fallback。
   - `Source.SLEEP` 只推进时间并消耗 buffer，不产生下载 event。
-  - 下载完成后写入本地 `ChunkStore`，调用 `register_chunk()`，记录 QoE/rebuffer/offload 事件。
+  - 下载完成后写入本地 `ChunkStore`，调用 `register_chunk()`，记录 QoE/rebuffer/offload 事件；如果 `register_chunk()` 因 client 已过期收到 404，会 re-register 并 retry 一次。
 - P2P deadline 公式为 `base_deadline_s * (1 + ln(1 + buffer_s))`。
 
 `ClientRunResult`
@@ -352,18 +352,38 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
 - 小型 HTTP helper，复用 P2 的 wire shape 和数据模型。
 - 关键接口：
   - `register_client(...) -> PeerInfo`
+  - `join_session(...) -> dict[str, str]`：调用 Tracker `/join`，获取自动签发的 `session_id/client_id/token`。
   - `heartbeat(...) -> None`
   - `register_chunk(...) -> None`
-  - `get_swarm(...) -> list[PeerInfo]`
-  - `get_chunk_peers(...) -> list[PeerInfo]`
+  - `get_tracker_config(...) -> dict[str, float]`：读取 Tracker 下发的 `ttl_s` 和 `client_timeout_s`；真实客户端用它统一本地 `ChunkStore` TTL。
+  - `get_swarm(...) -> list[PeerInfo]`：保留的 playhead 近邻发现接口，当前 client 主链路不调用。
+  - `get_chunk_peers(...) -> list[PeerInfo]`：当前 client 主链路用于获取拥有目标 chunk/quality 的 peer candidates。
 
-`run_client_smoke()`
+`run_loopback_clients()`
 
 - 启动本地 `TrackerState` HTTP server 和 synthetic `OriginServer`，再运行 N 个 `SwarmClient`。
-- 默认参数：loopback host `127.0.0.1`、`clients=4`、`chunks=8`、`stagger_s=4`。
-- CLI 支持 `--micro-chunks`、`--ttl-s`、`--swarm-size`、`--base-deadline-s`、`--w-incentive` 等 P3 运行参数。
+- 默认参数：loopback host `127.0.0.1`、`clients=4`、`stagger_s=4`；synthetic origin 默认 8 个 chunk，`.m4s` origin 未指定 `--chunks` 时使用全部可用分片。
+- CLI 支持 `--micro-chunks`、`--ttl-s`、`--swarm-size`、`--base-deadline-s`、`--w-incentive` 等 P3 运行参数；其中 `--ttl-s` 用于本地 Tracker，并通过 Tracker `/config` 下发给客户端。
 - 写出 `events.csv`、`metrics.csv`、`summary.json` 和 `plots/`。
-- CLI 入口：`swarm-client-smoke`。
+- CLI 入口：`swarm-client-loopback`。
+
+`player.py`
+
+- CLI 入口：`swarm-player`。
+- 面向“像播放器一样”的单客户端入口，只读取一个 YAML 配置。
+- 必填配置只有 `tracker_url` 和 `origin_url`；常用可选配置包括 `out_dir`、`session_id`、`p2p_enabled`、`upload_host`、`realtime`、`log_level` 和 `abr` 子映射。`upload_host` 只是 bind 地址，advertise/candidate 地址自动推导。
+- 启动时调用 `join_session()` 获取身份，调用 Tracker `/config` 同步 TTL，调用 Origin `/manifest` 获取 ladder、chunk duration、chunk sizes 和默认 chunk 数。
+- 关键接口：
+  - `PlayerClientConfig.from_mapping(...)`
+  - `PlayerConfig.from_yaml(path)`
+  - `run_player(config) -> ClientRunResult`
+
+`swarm_abr.net.run_services`
+
+- CLI 入口：`swarm-services`。
+- 同步启动 Tracker 与 Origin，打印两个 URL，并在 SIGINT/SIGTERM 时统一 shutdown。
+- Tracker/Origin 事件日志直接打印到 stdout，支持 `--log-level debug|info|warning|error` 和终端高亮；netns runner 会照常捕获到 `tracker.stdout.log` 和 `origin.stdout.log`。
+- Tracker 后台 expirer 在该入口中随 server 一起启动/停止；`--client-timeout-s` 和 `--expire-interval-s` 分别控制 heartbeat timeout 与主动清理频率。
 
 `swarm_abr.client.compare`
 
@@ -382,11 +402,14 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
 - `build_cleanup_script()` / `--cleanup-only` 用于异常退出后的手动清理。
 - 非 root 或缺少 `ip/tc` 时直接报错；自动化测试只验证检测/命令构造，不修改系统网络。
 - 当前不再使用 `flock`。
+- Tracker 命令会显式传入 `--ttl-s`、`--client-timeout-s` 和 `--expire-interval-s`，用于 netns 实验中的主动 peer/chunk 清理。
 
 `standalone.py`
 
 - CLI 入口：`swarm-client-standalone`。
 - 连接已有 Tracker/Origin URL 运行单个 `SwarmClient`。
+- 不接收本地 TTL 参数；启动时从 Tracker `/config` 同步 TTL。
+- 支持 `--log-level`；默认输出初始化、ABR 决策、下载完成和 DDL miss，debug 输出 peer 查询等细节。
 - 写出该客户端的 `events.csv`、`metrics.csv`、`summary.json`。
 
 ### P4 评估层
@@ -436,9 +459,8 @@ python -m pytest -q
   - 全 CDN 为 0。
   - 全 P2P 为 1。
   - CDN/P2P 混合按字节比例计算。
-- 验证 `summarize_results` 能正确累计 `cdn_bytes`、`p2p_bytes`、`ddl_fallback_rate`。
-- 验证 `jain_index` 对完全均等和全 0 输入的行为。
-- 验证 `p2p_success_rate` 只统计 source 为 P2P 的尝试。
+- 验证 `summarize_events` 能正确累计 `cdn_bytes`、`p2p_bytes`、`ddl_fallback_rate`、QoE 和 rebuffer。
+- 验证 P2P success rate 只统计 source 为 P2P 的尝试。
 
 `tests/test_swarm_bola.py`
 
@@ -447,7 +469,7 @@ python -m pytest -q
   - `CdnOnlyBolaPolicy` 选择结果等于 CDN rho 最大档位。
   - `w_incentive` 足够大且 `eta_global` 低时会偏向 P2P。
   - `eta_global` 很高时会回到 CDN。
-  - 所有 rho 为负时返回 `Source.SLEEP`。
+  - 所有 rho 为负时仍选择 argmax source/quality，由下载后的 sleep 处理 buffer cap。
   - P2P rho 对 `W` 单调上升，对 `eta` 单调下降。
 
 `tests/test_mab.py`
@@ -482,7 +504,8 @@ python -m pytest -q
 - 启动本地 `OriginServer`，验证：
   - `fetch_chunk()` 拉到的 bytes 与 store 中一致。
   - `fetch_chunk_range()` 能按 byte range 拉取片段。
-  - `fetch_chunk_sizes()` 能返回指定 chunk 的质量阶梯大小。
+  - `fetch_origin_manifest()` 能返回服务端下发的 bitrate ladder、chunk duration 和 chunk size 表。
+  - `fetch_chunk_sizes()` 仍能返回指定 chunk 的质量阶梯大小，作为兼容接口保留。
 
 `tests/test_net_micro_fetch.py`
 
@@ -534,22 +557,22 @@ python -m pytest -q
 python -m pytest -q
 ```
 
-短 smoke study：
+快速 study：
 
 ```bash
-swarm-offload-study --clients 2 --chunks 3 --w-values 0,5 --out-dir /tmp/swarm_abr_doc_smoke
+swarm-offload-study --clients 2 --chunks 3 --w-values 0,5 --out-dir /tmp/swarm_abr_doc_study
 ```
 
-P2 本机 smoke：
+P2 网络层测试：
 
 ```bash
-swarm-p2-smoke
+python -m pytest tests/test_net_*.py -q
 ```
 
-P3 单组 Python 客户端 smoke：
+P3 单组 Python 客户端 loopback 运行：
 
 ```bash
-swarm-client-smoke --clients 4 --chunks 8 --stagger-s 4 --out-dir /tmp/swarm_p3_smoke
+swarm-client-loopback --clients 4 --chunks 8 --stagger-s 4 --out-dir /tmp/swarm_p3_loopback
 ```
 
 P3 CDN-only 与 Swarm-P2P 对比：
@@ -569,6 +592,7 @@ P3 自定义真实码率 ladder：
 ```bash
 swarm-client-netns --dry-run --clients 4 --chunks 8 --bitrates-kbps 500,1000,2500 --cdn-egress-mbit 30
 swarm-client-netns --dry-run --clients 4 --chunks 8 --origin-manifest ./video_manifest.json --cdn-egress-mbit 30
+swarm-client-netns --dry-run --clients 4 --origin-m4s-root /home/zhr1502/project/fairness/data/video_sizes --cdn-egress-mbit 30
 ```
 
 P3 netns/tc CDN-only 对照：
@@ -586,7 +610,7 @@ swarm-p4-eval --compare-dir /tmp/swarm_p3_compare --out-dir /tmp/swarm_p4_eval -
 也可以直接用模块入口：
 
 ```bash
-python -m swarm_abr.sim.run_offload_study --clients 4 --chunks 8 --stagger-s 4 --cdn-mbps 8 --peer-upload-mbps 5 --w-values 0,3,6 --out-dir /tmp/swarm_abr_smoke
+python -m swarm_abr.sim.run_offload_study --clients 4 --chunks 8 --stagger-s 4 --cdn-mbps 8 --peer-upload-mbps 5 --w-values 0,3,6 --out-dir /tmp/swarm_abr_study
 ```
 
 实验入口会为每个配置写出：
@@ -594,7 +618,7 @@ python -m swarm_abr.sim.run_offload_study --clients 4 --chunks 8 --stagger-s 4 -
 - `events.csv`：chunk 级事件。
 - `metrics.csv`：client 级聚合指标。
 - `summary.json`：全局汇总。
-- `plots/`：bitrate、buffer、QoE、offload、Jain 等图。
+- `plots/`：bitrate、buffer、QoE、offload 等图。
 - `study_summary.csv`：多组 `W` 扫描的汇总。
 
 ## 当前测试边界

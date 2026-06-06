@@ -118,8 +118,17 @@ class UploadService:
         self._thread = None
 
     def candidate(self) -> dict[str, object]:
-        family = "ipv6" if ":" in self.host else "ipv4"
-        return {"type": "host", "ip": self.host, "port": self.port, "family": family, "ifname": "loopback" if self.host.startswith("127.") else None}
+        return self.candidate_for_host(self.host)
+
+    def candidate_for_host(self, host: str) -> dict[str, object]:
+        family = "ipv6" if ":" in host else "ipv4"
+        return {
+            "type": "host",
+            "ip": host,
+            "port": self.port,
+            "family": family,
+            "ifname": "loopback" if host.startswith("127.") or host == "::1" else None,
+        }
 
     def _serve(self) -> None:
         assert self._sock is not None
@@ -133,6 +142,7 @@ class UploadService:
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        print("UploadService: connection from", conn.getpeername())
         with conn:
             conn.settimeout(10.0)
             while not self._stop.is_set():

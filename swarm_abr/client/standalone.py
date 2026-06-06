@@ -7,7 +7,6 @@ import pandas as pd
 
 from swarm_abr.client.client import ClientConfig, SwarmClient
 from swarm_abr.config import SwarmAbrConfig
-from swarm_abr.net.origin import parse_bitrates_kbps
 from swarm_abr.metrics import write_outputs
 
 
@@ -27,12 +26,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-incentive", type=float, default=6.0)
     parser.add_argument("--base-deadline-s", type=float, default=2.0)
     parser.add_argument("--micro-chunks", type=int, default=SwarmAbrConfig.micro_chunks)
-    parser.add_argument("--ttl-s", type=float, default=SwarmAbrConfig.ttl_s)
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
-    parser.add_argument("--bitrates-kbps", help="Comma-separated bitrate ladder matching the origin ladder.")
-    parser.add_argument("--chunk-duration-s", type=float, default=SwarmAbrConfig.p_chunk_s)
     parser.add_argument("--realtime", action="store_true")
+    parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], default="info")
     return parser
 
 
@@ -43,12 +40,9 @@ def main(argv: list[str] | None = None) -> int:
         w_incentive=args.w_incentive,
         base_deadline_s=args.base_deadline_s,
         micro_chunks=args.micro_chunks,
-        ttl_s=args.ttl_s,
         swarm_size=args.swarm_size,
         mab_initial_rate_mbps=args.mab_initial_rate_mbps,
-        p_chunk_s=args.chunk_duration_s,
     )
-    bitrates = parse_bitrates_kbps(args.bitrates_kbps) if args.bitrates_kbps else None
     client = SwarmClient(
         ClientConfig(
             session_id=args.session_id,
@@ -61,9 +55,8 @@ def main(argv: list[str] | None = None) -> int:
             p2p_enabled=not args.disable_p2p,
             upload_host=args.upload_host,
             upload_port=args.upload_port,
-            chunk_duration_s=args.chunk_duration_s,
-            bitrates_kbps=tuple(bitrates) if bitrates is not None else ClientConfig.bitrates_kbps,
             realtime=args.realtime,
+            log_level=args.log_level,
         ),
         abr_config=config,
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,19 +10,23 @@ import pandas as pd
 
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.constants import VIDEO_BITRATES_KBPS
-from swarm_abr.metrics import quality_reward, summarize_events
-from swarm_abr.model import Decision, ScoreBreakdown, Source, SwarmAbrState
-from swarm_abr.net.models import PeerInfo
+from swarm_abr.metrics import quality_reward
+from swarm_abr.model import Decision, Source, SwarmAbrState
+from swarm_abr.net.models import Candidate, PeerInfo
+from swarm_abr.net.candidates import upload_candidate_for_url
 from swarm_abr.net.micro_fetch import MicroFetchResult, fetch_chunk_via_peers_with_size
-from swarm_abr.net.origin import fetch_chunk, fetch_chunk_sizes
+from swarm_abr.net.origin import OriginManifest, fetch_chunk, fetch_origin_manifest
+from swarm_abr.net.runtime_logging import configure_event_logger, log_event
 from swarm_abr.net.serve import ChunkStore, UploadService
 from swarm_abr.peers import UcbPeerSelector
-from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy
+from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy, select_with_quality_peers
 from swarm_abr.client.tracker_api import (
     get_chunk_peers,
+    get_tracker_config,
     heartbeat,
     register_chunk,
     register_client,
+    TrackerApiError,
 )
 
 
@@ -32,15 +37,16 @@ class ClientConfig:
     token: str
     tracker_url: str
     origin_url: str
-    chunks: int = 8
+    chunks: int | None = 8
     start_delay_s: float = 0.0
     p2p_enabled: bool = True
     upload_host: str = "127.0.0.1"
     upload_port: int = 0
     chunk_duration_s: float = 4.0
-    bitrates_kbps: tuple[int, ...] = tuple(VIDEO_BITRATES_KBPS)
+    bitrates_kbps: tuple[int, ...] = ()
     realtime: bool = False
     stop_upload_on_finish: bool = True
+    log_level: str = "info"
 
 
 @dataclass(frozen=True)
@@ -76,28 +82,64 @@ class SwarmClient:
         self.throughput_history_mbps: list[float] = []
         self.events: list[dict] = []
         self.virtual_time_s = 0.0
+        self.origin_manifest: OriginManifest | None = None
+        self.target_chunks = client_config.chunks
+        self.client_timeout_s = self.abr_config.ttl_s
+        self.advertised_candidate: Candidate | None = None
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self.bitrates_kbps = tuple(client_config.bitrates_kbps or VIDEO_BITRATES_KBPS)
+        self.chunk_duration_s = client_config.chunk_duration_s
+        self.logger = configure_event_logger(f"swarm_abr.client.{client_config.client_id}", level=client_config.log_level)
+        log_event(
+            self.logger,
+            "client_init",
+            client_id=client_config.client_id,
+            session_id=client_config.session_id,
+            chunks=client_config.chunks if client_config.chunks is not None else "manifest",
+            p2p_enabled=self.abr_config.p2p_enabled,
+            upload_host=client_config.upload_host,
+            upload_port=client_config.upload_port,
+            realtime=client_config.realtime,
+            start_delay_s=client_config.start_delay_s,
+            w_incentive=self.abr_config.w_incentive,
+            base_deadline_s=self.abr_config.base_deadline_s,
+            micro_chunks=self.abr_config.micro_chunks,
+            q_max_s=self.abr_config.q_max_s,
+        )
 
     def run(self) -> pd.DataFrame:
         if self.client_config.start_delay_s > 0:
+            log_event(
+                self.logger,
+                "client_start_delay",
+                client_id=self.client_config.client_id,
+                delay_s=self.client_config.start_delay_s,
+                realtime=self.client_config.realtime,
+            )
             self._advance_time(self.client_config.start_delay_s)
-        self.upload.start()
-        register_client(
-            self.client_config.tracker_url,
-            self.client_config.session_id,
-            self.client_config.client_id,
-            self.client_config.token,
-            self.playhead_s,
-            [self.upload.candidate()],
-        )
+        self._load_tracker_config()
+        self._load_origin_manifest()
         try:
-            while self.chunk_id < self.client_config.chunks:
-                heartbeat(
-                    self.client_config.tracker_url,
-                    self.client_config.session_id,
-                    self.client_config.client_id,
-                    self.client_config.token,
-                    self.playhead_s,
-                )
+            self.upload.start()
+            self.advertised_candidate = upload_candidate_for_url(
+                self.client_config.tracker_url,
+                self.upload.port,
+                bind_host=self.upload.host,
+            )
+            log_event(
+                self.logger,
+                "client_upload_start",
+                client_id=self.client_config.client_id,
+                upload_bind_host=self.upload.host,
+                upload_advertise_host=self.advertised_candidate.ip,
+                upload_port=self.upload.port,
+                ttl_s=self.store.ttl_s,
+            )
+            self._register_with_tracker(reason="initial")
+            self._start_heartbeat_loop()
+            while self.chunk_id < self._target_chunks():
+                self._send_heartbeat()
                 self._step()
         finally:
             if self.client_config.stop_upload_on_finish:
@@ -105,18 +147,16 @@ class SwarmClient:
         return pd.DataFrame(self.events)
 
     def close(self) -> None:
+        self._stop_heartbeat_loop()
         self.upload.stop()
+        log_event(self.logger, "client_upload_stop", client_id=self.client_config.client_id)
 
     @property
     def playhead_s(self) -> float:
-        return max(0.0, self.chunk_id * self.client_config.chunk_duration_s - self.buffer_s)
+        return max(0.0, self.chunk_id * self.chunk_duration_s - self.buffer_s)
 
     def _step(self) -> None:
-        chunk_sizes = fetch_chunk_sizes(
-            self.client_config.origin_url,
-            self.chunk_id,
-            len(self.client_config.bitrates_kbps),
-        )
+        chunk_sizes = self._chunk_sizes(self.chunk_id)
         state = SwarmAbrState(
             client_id=_numeric_client_id(self.client_config.client_id),
             chunk_id=self.chunk_id,
@@ -127,19 +167,42 @@ class SwarmClient:
             peer_rates_mbps=self.mab.means(),
             w_incentive=self.abr_config.w_incentive,
             gamma=self.abr_config.gamma,
-            p_chunk_s=self.client_config.chunk_duration_s,
+            p_chunk_s=self.chunk_duration_s,
             q_max_s=self.abr_config.q_max_s,
             last_quality_idx=self.last_quality_idx,
             throughput_history_mbps=list(self.throughput_history_mbps),
-            available_bitrates_kbps=list(self.client_config.bitrates_kbps),
+            available_bitrates_kbps=list(self.bitrates_kbps),
         )
         decision, peers_by_quality = self._select_with_quality_peers(state)
+        peer_count = len(peers_by_quality.get(decision.quality_idx, []))
+        log_event(
+            self.logger,
+            "client_decision",
+            client_id=self.client_config.client_id,
+            chunk_id=self.chunk_id,
+            source=decision.source.value,
+            quality_idx=decision.quality_idx,
+            bitrate_kbps=self.bitrates_kbps[decision.quality_idx],
+            score=decision.score,
+            buffer_s=self.buffer_s,
+            peers=peer_count,
+            sleep_s=decision.sleep_s,
+        )
         if decision.should_sleep:
             self._sleep_buffer(decision.sleep_s)
             return
         if decision.source == Source.P2P:
             peers = peers_by_quality.get(decision.quality_idx, [])
+            print(peers)
             if not peers:
+                log_event(
+                    self.logger,
+                    "client_p2p_no_peers_fallback",
+                    level="warning",
+                    client_id=self.client_config.client_id,
+                    chunk_id=self.chunk_id,
+                    quality_idx=decision.quality_idx,
+                )
                 decision = CdnOnlyBolaPolicy(self.abr_config).select(state)
                 if decision.should_sleep:
                     self._sleep_buffer(decision.sleep_s)
@@ -152,6 +215,15 @@ class SwarmClient:
         self._commit_download(decision.source, decision.quality_idx, result)
 
     def _download_cdn(self, quality_idx: int) -> tuple[MicroFetchResult, float]:
+        log_event(
+            self.logger,
+            "client_download_start",
+            level="debug",
+            client_id=self.client_config.client_id,
+            chunk_id=self.chunk_id,
+            quality_idx=quality_idx,
+            source=Source.CDN.value,
+        )
         start = time.monotonic()
         data = fetch_chunk(self.client_config.origin_url, self.chunk_id, quality_idx)
         elapsed = max(time.monotonic() - start, 1e-6)
@@ -170,6 +242,18 @@ class SwarmClient:
         peers: list[PeerInfo],
     ) -> tuple[MicroFetchResult, float]:
         deadline_s = self._deadline()
+        log_event(
+            self.logger,
+            "client_download_start",
+            level="debug",
+            client_id=self.client_config.client_id,
+            chunk_id=self.chunk_id,
+            quality_idx=quality_idx,
+            source=Source.P2P.value,
+            peers=len(peers),
+            deadline_s=deadline_s,
+            chunk_size_bytes=chunk_size_bytes,
+        )
         start = time.monotonic()
         result = fetch_chunk_via_peers_with_size(
             peers,
@@ -181,6 +265,26 @@ class SwarmClient:
             deadline_s=deadline_s,
         )
         elapsed = max(time.monotonic() - start, 1e-6)
+        if result.ddl_fallbacks:
+            fallback_peer_ids = ",".join(
+                part.peer_id or "none"
+                for part in result.parts
+                if part.ddl_fallback
+            )
+            log_event(
+                self.logger,
+                "client_ddl_miss",
+                level="warning",
+                client_id=self.client_config.client_id,
+                chunk_id=self.chunk_id,
+                quality_idx=quality_idx,
+                fallback_parts=result.ddl_fallbacks,
+                cdn_bytes=result.cdn_bytes,
+                p2p_bytes=result.p2p_bytes,
+                deadline_s=deadline_s,
+                elapsed_s=elapsed,
+                peers=fallback_peer_ids,
+            )
         for part in result.parts:
             if part.peer_id is None:
                 continue
@@ -193,11 +297,11 @@ class SwarmClient:
         result, download_s = download
         buffer_before = self.buffer_s
         rebuffer_s = max(download_s - buffer_before, 0.0)
-        uncapped_buffer_after = max(buffer_before - download_s, 0.0) + self.client_config.chunk_duration_s
+        uncapped_buffer_after = max(buffer_before - download_s, 0.0) + self.chunk_duration_s
         sleep_s = max(uncapped_buffer_after - self.abr_config.q_max_s, 0.0)
         buffer_after = min(uncapped_buffer_after, self.abr_config.q_max_s)
-        previous_bitrate = self.client_config.bitrates_kbps[self.last_quality_idx]
-        bitrate = self.client_config.bitrates_kbps[quality_idx]
+        previous_bitrate = self.bitrates_kbps[self.last_quality_idx]
+        bitrate = self.bitrates_kbps[quality_idx]
         qoe = quality_reward(
             bitrate,
             previous_bitrate,
@@ -206,14 +310,7 @@ class SwarmClient:
             smooth_penalty=self.abr_config.smooth_penalty,
         )
         self.store.put(self.chunk_id, quality_idx, result.data)
-        register_chunk(
-            self.client_config.tracker_url,
-            self.client_config.session_id,
-            self.client_config.client_id,
-            self.client_config.token,
-            self.chunk_id,
-            quality_idx,
-        )
+        self._register_chunk_with_retry(self.chunk_id, quality_idx)
         throughput = len(result.data) * 8.0 / 1_000_000.0 / max(download_s, 1e-9)
         self.throughput_history_mbps.append(throughput)
         self.events.append(
@@ -239,6 +336,26 @@ class SwarmClient:
                 "qoe": qoe,
             }
         )
+        log_event(
+            self.logger,
+            "client_download_done",
+            client_id=self.client_config.client_id,
+            chunk_id=self.chunk_id,
+            source=source.value,
+            quality_idx=quality_idx,
+            bitrate_kbps=bitrate,
+            chunk_size_bytes=len(result.data),
+            cdn_bytes=result.cdn_bytes,
+            p2p_bytes=result.p2p_bytes,
+            duration_s=download_s,
+            throughput_mbps=throughput,
+            buffer_before_s=buffer_before,
+            buffer_after_s=buffer_after,
+            sleep_s=sleep_s,
+            rebuffer_s=rebuffer_s,
+            ddl_fallbacks=result.ddl_fallbacks,
+            qoe=qoe,
+        )
         self.buffer_s = buffer_after
         self.last_quality_idx = quality_idx
         self.chunk_id += 1
@@ -254,82 +371,238 @@ class SwarmClient:
             quality_idx,
             limit=self.abr_config.swarm_size,
         )
+        log_event(
+            self.logger,
+            "client_chunk_peers",
+            level="debug",
+            client_id=self.client_config.client_id,
+            chunk_id=chunk_id,
+            quality_idx=quality_idx,
+            peers=len(peers),
+        )
         return peers
 
     def _select_with_quality_peers(self, state: SwarmAbrState) -> tuple[Decision, dict[int, list[PeerInfo]]]:
-        base_scores = self.policy.compute_scores(state)
-        peers_by_quality: dict[int, list[PeerInfo]] = {}
-        score_rows: list[ScoreBreakdown] = []
-        best_score = -float("inf")
-        best_quality = 0
-        best_source = Source.CDN
+        def peers_for_quality(quality_idx: int) -> list[PeerInfo]:
+            return self._chunk_peers(state.chunk_id, quality_idx)
 
-        for score in base_scores:
-            rho_cdn = score.rho_cdn
-            rho_p2p = None
-            if rho_cdn is not None and rho_cdn > best_score:
-                best_score = rho_cdn
-                best_quality = score.quality_idx
-                best_source = Source.CDN
-
-            if self.abr_config.p2p_enabled:
-                peers = self._chunk_peers(state.chunk_id, score.quality_idx)
-                peers_by_quality[score.quality_idx] = peers
-                if peers and score.rho_p2p is not None:
-                    candidate_ids = [_peer_key(peer.client_id) for peer in peers]
-                    target_mbps = state.bitrate_mbps(score.quality_idx)
-                    q_buffer_chunks = state.q_buffer_s / state.p_chunk_s
-                    eta = self.mab.eta_global(
-                        target_bitrate_mbps=target_mbps,
-                        top_n=self.abr_config.micro_chunks,
-                        beta=self.abr_config.beta,
-                        penalty=self.abr_config.eta_penalty,
-                        candidates=candidate_ids,
-                    )
-                    rho_p2p = (score.utility + state.w_incentive - q_buffer_chunks) / (
-                        score.chunk_size_bits * (1.0 + max(eta, 0.0))
-                    )
-                    if rho_p2p > best_score:
-                        best_score = rho_p2p
-                        best_quality = score.quality_idx
-                        best_source = Source.P2P
-
-            score_rows.append(
-                ScoreBreakdown(
-                    quality_idx=score.quality_idx,
-                    chunk_size_bits=score.chunk_size_bits,
-                    utility=score.utility,
-                    rho_cdn=rho_cdn,
-                    rho_p2p=rho_p2p,
-                )
+        def eta_for_quality(quality_idx: int, peers: list[PeerInfo]) -> float:
+            candidate_ids = [_peer_key(peer.client_id) for peer in peers]
+            return self.mab.eta_global(
+                target_bitrate_mbps=state.bitrate_mbps(quality_idx),
+                top_n=self.abr_config.micro_chunks,
+                beta=self.abr_config.beta,
+                penalty=self.abr_config.eta_penalty,
+                candidates=candidate_ids,
             )
 
-        if best_score == -float("inf"):
-            return (
-                Decision(
-                    quality_idx=best_quality,
-                    source=Source.SLEEP,
-                    sleep_s=self.abr_config.sleep_interval_s,
-                    score=best_score,
-                    scores=tuple(score_rows),
-                ),
-                peers_by_quality,
-            )
-        return (
-            Decision(
-                quality_idx=best_quality,
-                source=best_source,
-                score=best_score,
-                scores=tuple(score_rows),
-            ),
-            peers_by_quality,
+        return select_with_quality_peers(
+            self.policy,
+            state,
+            p2p_enabled=self.abr_config.p2p_enabled,
+            sleep_interval_s=self.abr_config.sleep_interval_s,
+            peers_for_quality=peers_for_quality,
+            eta_for_quality=eta_for_quality,
         )
 
     def _deadline(self) -> float:
         return self.abr_config.base_deadline_s * (1.0 + math.log1p(max(self.buffer_s, 0.0)))
 
+    def _load_tracker_config(self) -> None:
+        tracker_config = get_tracker_config(self.client_config.tracker_url)
+        ttl_s = tracker_config["ttl_s"]
+        self.client_timeout_s = tracker_config["client_timeout_s"]
+        self.abr_config = SwarmAbrConfig.from_mapping({**self.abr_config.to_dict(), "ttl_s": ttl_s})
+        self.store.ttl_s = ttl_s
+        self.policy = SwarmBolaPolicy(self.abr_config) if self.abr_config.p2p_enabled else CdnOnlyBolaPolicy(self.abr_config)
+        log_event(
+            self.logger,
+            "client_tracker_config",
+            client_id=self.client_config.client_id,
+            ttl_s=ttl_s,
+            client_timeout_s=self.client_timeout_s,
+        )
+
+    def _register_with_tracker(self, reason: str) -> None:
+        if self.advertised_candidate is None:
+            raise RuntimeError("upload candidate is not ready")
+        register_client(
+            self.client_config.tracker_url,
+            self.client_config.session_id,
+            self.client_config.client_id,
+            self.client_config.token,
+            self.playhead_s,
+            [self.advertised_candidate],
+        )
+        log_event(
+            self.logger,
+            "client_registered",
+            client_id=self.client_config.client_id,
+            tracker_url=self.client_config.tracker_url,
+            playhead_s=self.playhead_s,
+            reason=reason,
+        )
+
+    def _register_chunk_with_retry(self, chunk_id: int, quality_idx: int) -> None:
+        try:
+            register_chunk(
+                self.client_config.tracker_url,
+                self.client_config.session_id,
+                self.client_config.client_id,
+                self.client_config.token,
+                chunk_id,
+                quality_idx,
+            )
+            return
+        except TrackerApiError as exc:
+            if exc.status != 404:
+                raise
+            log_event(
+                self.logger,
+                "client_tracker_reregister",
+                level="warning",
+                client_id=self.client_config.client_id,
+                reason="register_chunk_404",
+                chunk_id=chunk_id,
+                quality_idx=quality_idx,
+            )
+            self._register_with_tracker(reason="register_chunk_retry")
+            register_chunk(
+                self.client_config.tracker_url,
+                self.client_config.session_id,
+                self.client_config.client_id,
+                self.client_config.token,
+                chunk_id,
+                quality_idx,
+            )
+
+    def _send_heartbeat(self) -> None:
+        try:
+            heartbeat(
+                self.client_config.tracker_url,
+                self.client_config.session_id,
+                self.client_config.client_id,
+                self.client_config.token,
+                self.playhead_s,
+            )
+        except TrackerApiError as exc:
+            if exc.status != 404:
+                raise
+            log_event(
+                self.logger,
+                "client_tracker_reregister",
+                level="warning",
+                client_id=self.client_config.client_id,
+                reason="heartbeat_404",
+            )
+            self._register_with_tracker(reason="heartbeat_retry")
+
+    def _start_heartbeat_loop(self) -> None:
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            return
+        interval_s = self._heartbeat_interval_s()
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(interval_s,),
+            daemon=True,
+            name=f"heartbeat-{self.client_config.client_id}",
+        )
+        self._heartbeat_thread.start()
+        log_event(
+            self.logger,
+            "client_heartbeat_start",
+            level="debug",
+            client_id=self.client_config.client_id,
+            interval_s=interval_s,
+            client_timeout_s=self.client_timeout_s,
+        )
+
+    def _stop_heartbeat_loop(self) -> None:
+        thread = self._heartbeat_thread
+        if thread is None:
+            return
+        self._heartbeat_stop.set()
+        thread.join(timeout=2.0)
+        self._heartbeat_thread = None
+        self._heartbeat_stop.clear()
+        log_event(self.logger, "client_heartbeat_stop", level="debug", client_id=self.client_config.client_id)
+
+    def _heartbeat_loop(self, interval_s: float) -> None:
+        while not self._heartbeat_stop.wait(interval_s):
+            try:
+                self._send_heartbeat()
+            except Exception as exc:
+                log_event(
+                    self.logger,
+                    "client_heartbeat_error",
+                    level="warning",
+                    client_id=self.client_config.client_id,
+                    error=str(exc),
+                )
+
+    def _heartbeat_interval_s(self) -> float:
+        return max(0.1, min(self.client_timeout_s / 3.0, 10.0))
+
+    def _load_origin_manifest(self) -> None:
+        manifest = fetch_origin_manifest(self.client_config.origin_url)
+        if self.client_config.chunks is None:
+            self.target_chunks = len(manifest.chunk_sizes_bytes)
+        elif self.client_config.chunks <= 0:
+            raise ValueError("chunks must be positive")
+        elif self.client_config.chunks > len(manifest.chunk_sizes_bytes):
+            raise ValueError(
+                f"origin exposes only {len(manifest.chunk_sizes_bytes)} chunks, "
+                f"requested {self.client_config.chunks}"
+            )
+        else:
+            self.target_chunks = self.client_config.chunks
+        if len(manifest.bitrates_kbps) == 0:
+            raise ValueError("origin manifest has no bitrate ladder")
+        for chunk_id, sizes in enumerate(manifest.chunk_sizes_bytes):
+            if len(sizes) != len(manifest.bitrates_kbps):
+                raise ValueError(
+                    f"origin manifest chunk {chunk_id} has {len(sizes)} sizes for "
+                    f"{len(manifest.bitrates_kbps)} bitrates"
+                )
+        self.origin_manifest = manifest
+        self.bitrates_kbps = tuple(manifest.bitrates_kbps)
+        self.chunk_duration_s = manifest.chunk_duration_s
+        self.abr_config = SwarmAbrConfig.from_mapping({**self.abr_config.to_dict(), "p_chunk_s": self.chunk_duration_s})
+        self.policy = SwarmBolaPolicy(self.abr_config) if self.abr_config.p2p_enabled else CdnOnlyBolaPolicy(self.abr_config)
+        log_event(
+            self.logger,
+            "client_origin_manifest",
+            client_id=self.client_config.client_id,
+            chunks=len(manifest.chunk_sizes_bytes),
+            target_chunks=self.target_chunks,
+            qualities=len(manifest.bitrates_kbps),
+            chunk_duration_s=manifest.chunk_duration_s,
+            bitrates_kbps=",".join(str(value) for value in manifest.bitrates_kbps),
+        )
+
+    def _chunk_sizes(self, chunk_id: int) -> list[int]:
+        if self.origin_manifest is None:
+            self._load_origin_manifest()
+        assert self.origin_manifest is not None
+        return list(self.origin_manifest.chunk_sizes_bytes[chunk_id])
+
+    def _target_chunks(self) -> int:
+        if self.target_chunks is None:
+            self._load_origin_manifest()
+        assert self.target_chunks is not None
+        return self.target_chunks
+
     def _sleep_buffer(self, requested_s: float) -> None:
         sleep_s = min(max(requested_s, 0.0), self.buffer_s)
+        log_event(
+            self.logger,
+            "client_sleep",
+            client_id=self.client_config.client_id,
+            requested_s=requested_s,
+            sleep_s=sleep_s,
+            buffer_before_s=self.buffer_s,
+        )
         self.buffer_s = max(0.0, self.buffer_s - sleep_s)
         self._advance_time(max(sleep_s, self.abr_config.sleep_interval_s))
 

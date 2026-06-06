@@ -2,23 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
 
 from swarm_abr.constants import CHUNK_DURATION_S, REBUF_PENALTY, SMOOTH_PENALTY
-from swarm_abr.model import ChunkResult
-
-
-def jain_index(values: Sequence[float] | np.ndarray) -> float:
-    arr = np.asarray(values, dtype=float)
-    if len(arr) == 0:
-        return float("nan")
-    denom = len(arr) * float(np.sum(arr**2))
-    if denom == 0:
-        return 1.0
-    return float((float(np.sum(arr)) ** 2) / denom)
 
 
 def quality_reward(
@@ -42,65 +31,7 @@ def offload_ratio(cdn_bytes: int | float, p2p_bytes: int | float) -> float:
     return float(p2p_bytes) / total
 
 
-def ddl_fallback_rate(results: Sequence[ChunkResult]) -> float:
-    if not results:
-        return 0.0
-    return sum(1 for result in results if result.ddl_fallback) / len(results)
-
-
-def p2p_success_rate(results: Sequence[ChunkResult]) -> float:
-    p2p_attempts = [result for result in results if result.source.value == "P2P"]
-    if not p2p_attempts:
-        return 0.0
-    return sum(1 for result in p2p_attempts if result.p2p_success) / len(p2p_attempts)
-
-
-def chunk_results_to_frame(results: Sequence[ChunkResult]) -> pd.DataFrame:
-    rows = []
-    for result in results:
-        rows.append(
-            {
-                "client_id": result.client_id,
-                "chunk_id": result.chunk_id,
-                "timestamp_s": result.timestamp_s,
-                "source": result.source.value,
-                "quality_idx": result.quality_idx,
-                "bitrate_kbps": result.bitrate_kbps,
-                "chunk_size_bytes": result.bytes,
-                "cdn_bytes": result.cdn_bytes,
-                "p2p_bytes": result.p2p_bytes,
-                "download_duration_s": result.download_s,
-                "measured_throughput_mbps": result.bytes * 8.0 / 1_000_000.0 / max(result.download_s, 1e-9),
-                "buffer_before_s": result.buffer_before_s,
-                "buffer_after_s": result.buffer_after_s,
-                "sleep_s": result.sleep_s,
-                "rebuffer_s": result.rebuffer_s,
-                "ddl_fallback": result.ddl_fallback,
-                "p2p_success": result.p2p_success,
-                "qoe": result.qoe,
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def summarize_results(results: Sequence[ChunkResult]) -> dict[str, float | int]:
-    cdn = int(sum(result.cdn_bytes for result in results))
-    p2p = int(sum(result.p2p_bytes for result in results))
-    qoes = [float(result.qoe) for result in results if result.qoe is not None]
-    return {
-        "chunks": len(results),
-        "cdn_bytes": cdn,
-        "p2p_bytes": p2p,
-        "offload_ratio": offload_ratio(cdn, p2p),
-        "ddl_fallback_rate": ddl_fallback_rate(results),
-        "p2p_success_rate": p2p_success_rate(results),
-        "qoe": float(sum(qoes)) if qoes else 0.0,
-        "avg_qoe_per_chunk": float(np.mean(qoes)) if qoes else 0.0,
-        "total_rebuffer_s": float(sum(result.rebuffer_s for result in results)),
-    }
-
-
-def summarize_events(events: pd.DataFrame | Iterable[dict], fairness_window_s: float = 20.0) -> tuple[pd.DataFrame, dict]:
+def summarize_events(events: pd.DataFrame | Iterable[dict]) -> tuple[pd.DataFrame, dict]:
     frame = _as_frame(events)
     if frame.empty:
         return pd.DataFrame(), {}
@@ -151,17 +82,14 @@ def summarize_events(events: pd.DataFrame | Iterable[dict], fairness_window_s: f
         "avg_qoe_per_client": float(metrics["qoe"].mean()),
         "avg_qoe_per_chunk": float(frame["qoe"].mean()) if "qoe" in frame else 0.0,
         "total_rebuffer_s": float(metrics["total_rebuffer_s"].sum()),
-        "jain_bitrate": jain_index(metrics["avg_bitrate_kbps"].to_numpy()),
-        "jain_qoe": jain_index(metrics["qoe"].to_numpy()),
-        "sliding_jain_mean": _sliding_jain_mean(frame, fairness_window_s),
     }
     return metrics, summary
 
 
-def write_outputs(events: pd.DataFrame, out_dir: Path, fairness_window_s: float = 20.0) -> tuple[pd.DataFrame, dict]:
+def write_outputs(events: pd.DataFrame, out_dir: Path) -> tuple[pd.DataFrame, dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
     events.to_csv(out_dir / "events.csv", index=False)
-    metrics, summary = summarize_events(events, fairness_window_s=fairness_window_s)
+    metrics, summary = summarize_events(events)
     metrics.to_csv(out_dir / "metrics.csv", index=False)
     with (out_dir / "summary.json").open("w") as f:
         json.dump(_json_safe(summary), f, indent=2)
@@ -187,28 +115,6 @@ def _mean_bool(frame: pd.DataFrame, column: str) -> float:
     if frame.empty or column not in frame:
         return 0.0
     return float(frame[column].astype(bool).mean())
-
-
-def _sliding_jain_mean(events: pd.DataFrame, window_s: float) -> float:
-    if events.empty or "timestamp_s" not in events:
-        return float("nan")
-    start = float(events["timestamp_s"].min())
-    end = float(events["timestamp_s"].max())
-    if end <= start:
-        return float("nan")
-    client_ids = sorted(events["client_id"].unique())
-    values = []
-    t = start
-    while t < end:
-        window = events[(events["timestamp_s"] >= t) & (events["timestamp_s"] < t + window_s)]
-        if not window.empty:
-            means = []
-            for client_id in client_ids:
-                group = window[window["client_id"] == client_id]
-                means.append(float(group["bitrate_kbps"].mean()) if not group.empty else 0.0)
-            values.append(jain_index(means))
-        t += window_s
-    return float(np.mean(values)) if values else float("nan")
 
 
 def _json_safe(value):
