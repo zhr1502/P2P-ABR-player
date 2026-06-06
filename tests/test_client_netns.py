@@ -1,0 +1,363 @@
+import pytest
+
+import swarm_abr.client.runner_netns as runner_netns
+from swarm_abr.client.runner_netns import (
+    NetnsTopology,
+    build_cleanup_script,
+    build_experiment_plan,
+    build_parser,
+    build_client_commands,
+    build_runtime_commands,
+    build_server_probe_commands,
+    build_server_commands,
+    build_service_probe_commands,
+    bridge_netfilter_dry_run_note,
+    disable_bridge_netfilter,
+    format_commands,
+    restore_bridge_netfilter,
+    run_experiment,
+    topology_from_args,
+)
+
+
+def test_netns_runner_builds_unlocked_plan() -> None:
+    topology = NetnsTopology(clients=2, chunks=3, stagger_s=4.0)
+    rendered = format_commands(build_experiment_plan(topology))
+    assert "flock" not in rendered
+    assert "ip netns add abr-server" in rendered
+    assert "ip link add abr-srvh type veth peer name abr-srvp" in rendered
+    assert "ip link set dev abr-br0 type bridge stp_state 0 forward_delay 0" in rendered
+    assert "ip netns add abr-client-0" in rendered
+    assert "tc qdisc replace" in rendered
+    assert "ip netns exec abr-server tc qdisc replace dev abr-srvp root netem" in rendered
+    assert "ip netns exec abr-client-0 tc qdisc replace dev abr-v0p root netem" in rendered
+    assert "ip netns exec abr-client-0" in rendered
+    assert "http://10.88.0.1:9000/healthz" in rendered
+    assert "# cleanup script" not in rendered
+    assert "swarm-client-standalone" in rendered
+    assert "ip netns exec abr-client-0 swarm-client-standalone" in rendered
+    assert "ip netns exec abr-client-0 python -c" in rendered
+
+
+def test_netns_runner_distinguishes_cdn_egress_and_client_upload_limits() -> None:
+    topology = NetnsTopology(
+        clients=1,
+        chunks=3,
+        client_upload_mbit=7,
+        client_delay_ms=5,
+        client_loss_pct=1.5,
+        cdn_egress_mbit=33,
+        cdn_delay_ms=10,
+        cdn_loss_pct=0.25,
+    )
+    rendered = format_commands(build_experiment_plan(topology))
+    assert (
+        "ip netns exec abr-server tc qdisc replace dev abr-srvp root netem "
+        "delay 10ms loss 0.25% rate 33mbit"
+    ) in rendered
+    assert (
+        "ip netns exec abr-client-0 tc qdisc replace dev abr-v0p root netem "
+        "delay 5ms loss 1.5% rate 7mbit"
+    ) in rendered
+
+
+def test_netns_runner_keeps_old_bottleneck_cli_alias() -> None:
+    args = build_parser().parse_args(
+        [
+            "--dry-run",
+            "--bottleneck-mbit",
+            "9",
+            "--delay-ms",
+            "11",
+            "--loss-pct",
+            "0.5",
+            "--cdn-egress-mbit",
+            "44",
+        ]
+    )
+    topology = topology_from_args(args)
+    assert topology.client_upload_mbit == 9
+    assert topology.client_delay_ms == 11
+    assert topology.client_loss_pct == 0.5
+    assert topology.cdn_egress_mbit == 44
+
+
+def test_netns_runner_can_keep_bridge_netfilter() -> None:
+    args = build_parser().parse_args(["--dry-run", "--keep-bridge-netfilter"])
+    topology = topology_from_args(args)
+    assert not topology.disable_bridge_netfilter
+    assert bridge_netfilter_dry_run_note(topology) == "# bridge netfilter left unchanged"
+
+
+def test_netns_runtime_commands_include_per_client_urls() -> None:
+    commands = build_runtime_commands(NetnsTopology(clients=2, chunks=3))
+    server_commands = build_server_commands(NetnsTopology(clients=2, chunks=3))
+    client_commands = [command for command in commands if "swarm-client-standalone" in command]
+    assert commands[:2] == server_commands
+    assert len(client_commands) == 2
+    assert "--tracker-url" in client_commands[0]
+    assert "http://10.88.0.1:9000" in client_commands[0]
+    assert "--origin-url" in client_commands[0]
+    assert "http://10.88.0.1:9100" in client_commands[0]
+    assert "--bitrates-kbps" in client_commands[0]
+    assert "300,750,1200,1850,2850,4300" in client_commands[0]
+    assert "--realtime" in client_commands[0]
+
+
+def test_netns_server_uses_real_default_bitrate_ladder() -> None:
+    commands = build_server_commands(NetnsTopology(clients=1, chunks=3))
+    origin = commands[1]
+    assert "--qualities" in origin
+    assert "6" in origin
+    assert "--bitrates-kbps" in origin
+    assert "300,750,1200,1850,2850,4300" in origin
+    assert "--chunk-duration-s" in origin
+    assert "4.0" in origin
+
+
+def test_netns_runner_parses_origin_ladder_args(tmp_path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        '{"chunk_duration_s":2.0,"bitrates_kbps":[500,1000],"chunk_sizes_bytes":[[125000,250000]]}',
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(["--dry-run", "--chunks", "1", "--origin-manifest", str(manifest)])
+    topology = topology_from_args(args)
+    rendered = format_commands(build_experiment_plan(topology))
+    assert topology.bitrates_kbps == (500, 1000)
+    assert topology.chunk_duration_s == 2.0
+    assert f"--manifest {manifest}" in rendered
+    assert "--bitrates-kbps 500,1000" in rendered
+    assert "--chunk-duration-s 2.0" in rendered
+
+
+def test_netns_client_commands_can_disable_realtime() -> None:
+    commands = build_client_commands(NetnsTopology(clients=1, chunks=3, client_realtime=False))
+    assert len(commands) == 1
+    assert "--realtime" not in commands[0]
+
+
+def test_netns_client_commands_can_disable_p2p() -> None:
+    commands = build_client_commands(NetnsTopology(clients=2, chunks=3, disable_p2p=True))
+    assert len(commands) == 2
+    assert "--disable-p2p" in commands[0]
+    assert "--disable-p2p" in commands[1]
+
+
+def test_netns_runner_parses_disable_p2p() -> None:
+    args = build_parser().parse_args(["--dry-run", "--disable-p2p"])
+    topology = topology_from_args(args)
+    assert topology.disable_p2p
+
+
+def test_netns_service_probe_commands_run_from_client_namespace() -> None:
+    commands = build_service_probe_commands(NetnsTopology(clients=2, startup_timeout_s=8.0))
+    rendered = format_commands(commands)
+    assert "ip netns exec abr-client-0" in rendered
+    assert "http://10.88.0.1:9000/healthz" in rendered
+    assert "http://10.88.0.1:9100/sizes?chunk_id=0&qualities=6" in rendered
+    assert "timeout=4.0" in rendered
+
+
+def test_netns_server_probe_commands_run_from_server_namespace() -> None:
+    commands = build_server_probe_commands(NetnsTopology(clients=2, startup_timeout_s=8.0))
+    rendered = format_commands(commands)
+    assert "ip netns exec abr-server" in rendered
+    assert "http://10.88.0.1:9000/healthz" in rendered
+
+
+def test_netns_cleanup_script_is_idempotent_shell() -> None:
+    script = build_cleanup_script(NetnsTopology(clients=1))
+    assert script.startswith("#!/usr/bin/env bash\nset +e\n")
+    assert "ip netns del abr-client-0 >/dev/null 2>&1 || true" in script
+    assert "ip link del abr-v0h >/dev/null 2>&1 || true" in script
+    assert "ip netns del abr-server >/dev/null 2>&1 || true" in script
+    assert "ip link del abr-br0 >/dev/null 2>&1 || true" in script
+
+
+def test_netns_cleanup_only_uses_ip_requirement(monkeypatch) -> None:
+    monkeypatch.setattr(runner_netns.shutil, "which", lambda name: "/bin/ip" if name == "ip" else None)
+    monkeypatch.setattr(runner_netns.os, "geteuid", lambda: 0)
+    cleaned = []
+    monkeypatch.setattr(runner_netns, "cleanup", lambda topology: cleaned.append(topology))
+    assert runner_netns.main(["--cleanup-only", "--clients", "1"]) == 0
+    assert cleaned
+
+
+def test_bridge_netfilter_disable_and_restore(tmp_path, monkeypatch) -> None:
+    first = tmp_path / "bridge-nf-call-iptables"
+    second = tmp_path / "bridge-nf-call-ip6tables"
+    first.write_text("1\n", encoding="ascii")
+    second.write_text("0\n", encoding="ascii")
+    missing = tmp_path / "bridge-nf-call-arptables"
+    monkeypatch.setattr(runner_netns, "BRIDGE_NETFILTER_PATHS", (first, second, missing))
+
+    state = disable_bridge_netfilter()
+    assert state.previous_values == {first: "1", second: "0"}
+    assert first.read_text(encoding="ascii") == "0\n"
+    assert second.read_text(encoding="ascii") == "0\n"
+
+    restore_bridge_netfilter(state)
+    assert first.read_text(encoding="ascii") == "1\n"
+    assert second.read_text(encoding="ascii") == "0\n"
+
+
+def test_netns_runner_supervises_long_lived_servers(monkeypatch, tmp_path) -> None:
+    calls = []
+
+    class FakeProcess:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.terminated = False
+
+        def poll(self):
+            return None if not self.terminated else -15
+
+        def wait(self, timeout=None):
+            if self.name.startswith("client"):
+                return 0
+            if self.terminated:
+                return -15
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.terminated = True
+
+    def fake_start(command, log_dir=None):
+        name = runner_netns._process_name(command)
+        calls.append(("start", name))
+        return runner_netns.ManagedProcess(name, command, FakeProcess(name))
+
+    monkeypatch.setattr(runner_netns, "run_commands", lambda commands: calls.append(("setup", len(commands))))
+    monkeypatch.setattr(runner_netns, "_start_process", fake_start)
+    monkeypatch.setattr(runner_netns, "_wait_for_servers", lambda processes: calls.append(("servers-ready", len(processes))))
+    monkeypatch.setattr(runner_netns, "_wait_for_services", lambda topology, processes: calls.append(("services-ready", len(processes))))
+    monkeypatch.setattr(runner_netns, "cleanup", lambda topology: calls.append(("cleanup", topology.clients)))
+    monkeypatch.setattr(
+        runner_netns,
+        "disable_bridge_netfilter",
+        lambda: calls.append(("disable-bridge-netfilter", None)) or runner_netns.BridgeNetfilterState({}),
+    )
+    monkeypatch.setattr(runner_netns, "restore_bridge_netfilter", lambda state: calls.append(("restore-bridge-netfilter", state)))
+
+    code = run_experiment(NetnsTopology(clients=2, chunks=1, out_dir=tmp_path))
+    assert code == 0
+    assert ("disable-bridge-netfilter", None) in calls
+    assert any(call[0] == "setup" for call in calls)
+    assert ("start", "tracker") in calls
+    assert ("start", "origin") in calls
+    assert ("servers-ready", 2) in calls
+    assert ("services-ready", 2) in calls
+    assert ("start", "client-0") in calls
+    assert ("start", "client-1") in calls
+    assert ("cleanup", 2) in calls
+    assert any(call[0] == "restore-bridge-netfilter" for call in calls)
+
+
+def test_netns_runner_cleans_up_on_keyboard_interrupt(monkeypatch, tmp_path) -> None:
+    calls = []
+
+    class FakeProcess:
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            calls.append(("terminate", None))
+
+        def kill(self):
+            calls.append(("kill", None))
+
+    def fake_wait_for_clients(_processes):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner_netns, "run_commands", lambda commands: calls.append(("setup", len(commands))))
+    monkeypatch.setattr(
+        runner_netns,
+        "_start_process",
+        lambda command, log_dir=None: runner_netns.ManagedProcess(
+            runner_netns._process_name(command),
+            command,
+            FakeProcess(),
+        ),
+    )
+    monkeypatch.setattr(runner_netns, "_wait_for_servers", lambda processes: None)
+    monkeypatch.setattr(runner_netns, "_wait_for_services", lambda topology, processes: None)
+    monkeypatch.setattr(runner_netns, "_wait_for_clients", fake_wait_for_clients)
+    monkeypatch.setattr(runner_netns, "cleanup", lambda topology: calls.append(("cleanup", topology.clients)))
+    monkeypatch.setattr(runner_netns, "disable_bridge_netfilter", lambda: runner_netns.BridgeNetfilterState({}))
+    monkeypatch.setattr(runner_netns, "restore_bridge_netfilter", lambda state: calls.append(("restore-bridge-netfilter", state)))
+
+    assert run_experiment(NetnsTopology(clients=1, chunks=1, out_dir=tmp_path)) == 1
+    assert ("cleanup", 1) in calls
+    assert any(call[0] == "terminate" for call in calls)
+    assert any(call[0] == "restore-bridge-netfilter" for call in calls)
+
+
+def test_netns_service_wait_reports_server_namespace_failure(monkeypatch) -> None:
+    class FakeProcess:
+        def poll(self):
+            return None
+
+    class FakeCompleted:
+        returncode = 1
+        stderr = "connection timed out"
+
+    monkeypatch.setattr(runner_netns.subprocess, "run", lambda *args, **kwargs: FakeCompleted())
+
+    with pytest.raises(RuntimeError, match="inside abr-server"):
+        runner_netns._wait_for_services(
+            NetnsTopology(clients=1, startup_timeout_s=0.01),
+            [runner_netns.ManagedProcess("tracker", ["tracker"], FakeProcess())],
+        )
+
+
+def test_netns_service_wait_reports_client_namespace_failure(monkeypatch) -> None:
+    class FakeProcess:
+        def poll(self):
+            return None
+
+    responses = [
+        (0, ""),
+        (0, ""),
+        (1, "client timeout"),
+        (1, "client timeout"),
+    ]
+
+    class FakeCompleted:
+        def __init__(self, returncode, stderr) -> None:
+            self.returncode = returncode
+            self.stderr = stderr
+
+    def fake_run(*args, **kwargs):
+        if responses:
+            returncode, stderr = responses.pop(0)
+            return FakeCompleted(returncode, stderr)
+        return FakeCompleted(1, "client timeout")
+
+    monkeypatch.setattr(runner_netns.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="but not from abr-client-0"):
+        runner_netns._wait_for_services(
+            NetnsTopology(clients=1, startup_timeout_s=0.01),
+            [runner_netns.ManagedProcess("tracker", ["tracker"], FakeProcess())],
+        )
+
+
+def test_netns_runner_reports_missing_system_tools(monkeypatch) -> None:
+    monkeypatch.setattr(runner_netns.shutil, "which", lambda _: None)
+    monkeypatch.setattr(runner_netns.os, "geteuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="missing required system tools"):
+        runner_netns.check_netns_requirements()
+
+
+def test_netns_runner_requires_root_when_tools_exist(monkeypatch) -> None:
+    monkeypatch.setattr(runner_netns.shutil, "which", lambda name: f"/run/current-system/sw/bin/{name}")
+    monkeypatch.setattr(runner_netns.os, "geteuid", lambda: 1000)
+    with pytest.raises(PermissionError, match="requires root"):
+        runner_netns.check_netns_requirements()

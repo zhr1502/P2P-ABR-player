@@ -1,0 +1,11 @@
+"""Package-local constants for Swarm-ABR experiments."""
+
+VIDEO_BITRATES_KBPS: list[int] = [300, 750, 1200, 1850, 2850, 4300]
+DEFAULT_QUALITY_IDX = 1
+CHUNK_DURATION_S = 4.0
+BUFFER_CAP_S = 30.0
+REBUF_PENALTY = 4.3
+SMOOTH_PENALTY = 1.0
+
+BITS_PER_BYTE = 8.0
+MBPS = 1_000_000.0
