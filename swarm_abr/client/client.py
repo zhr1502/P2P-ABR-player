@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,7 +60,12 @@ class ClientRunResult:
 
 
 class SwarmClient:
-    def __init__(self, client_config: ClientConfig, abr_config: SwarmAbrConfig | None = None) -> None:
+    def __init__(
+        self,
+        client_config: ClientConfig,
+        abr_config: SwarmAbrConfig | None = None,
+        chunk_sink: Callable[[int, int, bytes], None] | None = None,
+    ) -> None:
         self.client_config = client_config
         base = abr_config or SwarmAbrConfig(p_chunk_s=client_config.chunk_duration_s)
         self.abr_config = SwarmAbrConfig.from_mapping({**base.to_dict(), "p2p_enabled": client_config.p2p_enabled})
@@ -97,6 +103,7 @@ class SwarmClient:
         self._heartbeat_thread: threading.Thread | None = None
         self.bitrates_kbps = tuple(client_config.bitrates_kbps or VIDEO_BITRATES_KBPS)
         self.chunk_duration_s = client_config.chunk_duration_s
+        self._chunk_sink = chunk_sink
         self.logger = configure_event_logger(f"swarm_abr.client.{client_config.client_id}", level=client_config.log_level)
         log_event(
             self.logger,
@@ -321,6 +328,8 @@ class SwarmClient:
             smooth_penalty=self.abr_config.smooth_penalty,
         )
         self.store.put(self.chunk_id, quality_idx, result.data)
+        if self._chunk_sink is not None:
+            self._chunk_sink(self.chunk_id, quality_idx, result.data)
         throughput = len(result.data) * 8.0 / 1_000_000.0 / max(download_s, 1e-9)
         self.throughput_history_mbps.append(throughput)
         self.events.append(
@@ -369,7 +378,7 @@ class SwarmClient:
         self.buffer_s = buffer_after
         self.last_quality_idx = quality_idx
         self.chunk_id += 1
-        self._advance_time(download_s + sleep_s)
+        self._advance_time(download_s + sleep_s, realtime_sleep_s=sleep_s)
 
     def _select_with_quality_peers(self, state: SwarmAbrState) -> tuple[Decision, dict[int, list[PeerInfo]]]:
         availability = self._member_availability(state.chunk_id)
@@ -619,9 +628,10 @@ class SwarmClient:
         self.buffer_s = max(0.0, self.buffer_s - sleep_s)
         self._advance_time(max(sleep_s, self.abr_config.sleep_interval_s))
 
-    def _advance_time(self, elapsed_s: float) -> None:
-        if self.client_config.realtime and elapsed_s > 0:
-            time.sleep(elapsed_s)
+    def _advance_time(self, elapsed_s: float, realtime_sleep_s: float | None = None) -> None:
+        sleep_s = elapsed_s if realtime_sleep_s is None else realtime_sleep_s
+        if self.client_config.realtime and sleep_s > 0:
+            time.sleep(sleep_s)
         self.virtual_time_s += max(elapsed_s, 0.0)
 
 

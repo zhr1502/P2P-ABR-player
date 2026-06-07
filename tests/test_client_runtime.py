@@ -216,6 +216,88 @@ def test_swarm_client_high_buffer_decides_before_post_download_sleep() -> None:
         runtime.stop()
 
 
+def test_realtime_commit_does_not_sleep_download_duration_twice(monkeypatch) -> None:
+    from swarm_abr.net.micro_fetch import MicroFetchResult
+    from swarm_abr.model import Source
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("swarm_abr.client.client.time.sleep", sleeps.append)
+    client = SwarmClient(
+        ClientConfig(
+            session_id="s",
+            client_id="client-0",
+            token="token-0",
+            tracker_url="http://tracker",
+            origin_url="http://origin",
+            chunks=1,
+            p2p_enabled=False,
+            realtime=True,
+        ),
+        SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0),
+    )
+    client.buffer_s = 20.0
+
+    client._commit_download(
+        Source.CDN,
+        0,
+        (
+            MicroFetchResult(
+                data=b"x",
+                cdn_bytes=1,
+                p2p_bytes=0,
+                ddl_fallbacks=0,
+                parts=(),
+            ),
+            5.0,
+        ),
+    )
+
+    assert sleeps == []
+    assert client.virtual_time_s == 5.0
+    assert client.buffer_s == 19.0
+
+
+def test_realtime_commit_only_sleeps_post_download_sleep(monkeypatch) -> None:
+    from swarm_abr.net.micro_fetch import MicroFetchResult
+    from swarm_abr.model import Source
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("swarm_abr.client.client.time.sleep", sleeps.append)
+    client = SwarmClient(
+        ClientConfig(
+            session_id="s",
+            client_id="client-0",
+            token="token-0",
+            tracker_url="http://tracker",
+            origin_url="http://origin",
+            chunks=1,
+            p2p_enabled=False,
+            realtime=True,
+        ),
+        SwarmAbrConfig(p2p_enabled=False, q_max_s=30.0, w_incentive=0.0),
+    )
+    client.buffer_s = 30.0
+
+    client._commit_download(
+        Source.CDN,
+        0,
+        (
+            MicroFetchResult(
+                data=b"x",
+                cdn_bytes=1,
+                p2p_bytes=0,
+                ddl_fallbacks=0,
+                parts=(),
+            ),
+            1.0,
+        ),
+    )
+
+    assert sleeps == [3.0]
+    assert client.virtual_time_s == 4.0
+    assert client.buffer_s == 30.0
+
+
 def test_run_loopback_clients_events_have_expected_columns(tmp_path) -> None:
     result = run_loopback_clients(clients=1, chunks=2, out_dir=tmp_path, p2p_enabled=False)
     expected = {
