@@ -4,11 +4,12 @@
 
 ## 当前能力
 
-- Tracker：HTTP JSON 服务，支持客户端注册、heartbeat、playhead swarm 查询、chunk TTL 注册表和 chunk owner 查询。当前下载主链路使用 chunk owner 查询。运行入口会启动后台 expirer，按 `ttl_s` 清理过期 chunk，并按 `client_timeout_s` 主动清理没有 heartbeat 的客户端及其 chunk 记录。
+- Tracker：HTTP JSON 服务，支持客户端注册、heartbeat、playhead swarm 查询、chunk TTL 注册表和 chunk owner 查询。当前真实客户端下载主链路使用 `/swarm` 发现近邻 peer，再通过 peer 侧 `have` 查询确认 chunk 可用性；Tracker 的 chunk owner 查询作为兼容 API 保留。运行入口会启动后台 expirer，按 `ttl_s` 清理过期 chunk，并按 `client_timeout_s` 主动清理没有 heartbeat 的客户端及其 chunk 记录。
 - Candidate：默认支持 host IPv4/IPv6；P2 主线使用直连 TCP，UDP punching 仅保留空实现。
 - TCP-Direct：用可靠有序 TCP 连接传输 micro-chunk，消息使用 4-byte 长度前缀分帧。
-- UploadService：客户端侧上传服务，按 TTL 缓存提供 chunk 的 micro 切片。
-- Micro-fetch：对当前 chunk 的候选 peer 并发发起 TCP request；失败或 deadline 超时的 micro range 从 Origin 补齐。
+- UploadService：客户端侧上传服务，按 TTL 缓存提供 `have` 查询和 chunk 的 micro 切片。
+- PeerConnectionPool：客户端侧长生命周期连接池，对 `/swarm` 近邻 peer 保持温连接，按 chunk-step 发 `have` 查询，并复用 socket 取 micro-chunk。
+- Micro-fetch：对当前 chunk 的候选 peer 并发发起 TCP request；失败或 deadline 超时的 micro range 从 Origin 补齐。传入长连接 pool 时不会关闭连接，未传入时仍使用临时连接保持旧接口行为。
 - Origin：轻量 HTTP origin server，作为 CDN fallback 字节来源。
 - DDL：TCP request 使用 deadline timeout；超时抛出 `DdlTimeout`，上层可转 CDN 补齐。
 

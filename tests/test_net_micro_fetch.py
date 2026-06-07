@@ -1,6 +1,7 @@
 from swarm_abr.net.micro_fetch import fetch_chunk_via_peers
 from swarm_abr.net.models import PeerInfo
 from swarm_abr.net.origin import OriginServer, synthetic_origin_store
+from swarm_abr.net.pool import PeerConnectionPool
 from swarm_abr.net.serve import ChunkStore, UploadService
 
 
@@ -95,5 +96,34 @@ def test_fetch_chunk_via_peers_falls_back_when_peer_request_fails() -> None:
         assert result.ddl_fallbacks == 1
         assert [part.source for part in result.parts] == ["CDN", "CDN"]
     finally:
+        service.stop()
+        origin.stop()
+
+
+def test_fetch_chunk_via_peers_reuses_explicit_pool_between_fetches() -> None:
+    origin_store = synthetic_origin_store(num_chunks=1, qualities=1, base_size=4096)
+    origin = OriginServer(origin_store, host="127.0.0.1", port=0)
+    origin.start()
+    upload_store = ChunkStore(ttl_s=30.0)
+    upload_store.put(0, 0, origin_store.get(0, 0) or b"")
+    service = UploadService(upload_store, client_id="peer-a", token="secret", host="127.0.0.1", port=0)
+    service.start()
+    pool = PeerConnectionPool()
+    try:
+        peer = PeerInfo.from_mapping(
+            {
+                "client_id": "peer-a",
+                "token": "secret",
+                "playhead_s": 0.0,
+                "candidates": [service.candidate()],
+            }
+        )
+        first = fetch_chunk_via_peers([peer], origin.url, 0, 0, micro_chunks=1, deadline_s=2.0, pool=pool)
+        sock = pool.sockets["peer-a"]
+        second = fetch_chunk_via_peers([peer], origin.url, 0, 0, micro_chunks=1, deadline_s=2.0, pool=pool)
+        assert first.data == second.data == origin_store.get(0, 0)
+        assert pool.sockets["peer-a"] is sock
+    finally:
+        pool.close_all()
         service.stop()
         origin.stop()

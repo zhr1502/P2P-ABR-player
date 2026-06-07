@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from swarm_abr.net.models import ChunkKey, PeerInfo
 from swarm_abr.net.origin import fetch_chunk, fetch_chunk_range
+from swarm_abr.net.pool import PeerConnectionPool
 from swarm_abr.net.serve import micro_range
 from swarm_abr.net.transport import TcpDirectTransport
 
@@ -35,6 +36,7 @@ def fetch_chunk_via_peers(
     micro_chunks: int,
     deadline_s: float,
     transport: TcpDirectTransport | None = None,
+    pool: PeerConnectionPool | None = None,
 ) -> MicroFetchResult:
     if micro_chunks <= 0:
         raise ValueError("micro_chunks must be positive")
@@ -48,6 +50,7 @@ def fetch_chunk_via_peers(
         micro_chunks=micro_chunks,
         deadline_s=deadline_s,
         transport=transport,
+        pool=pool,
         known_origin_data=origin_data,
     )
 
@@ -62,28 +65,37 @@ def fetch_chunk_via_peers_with_size(
     deadline_s: float,
     transport: TcpDirectTransport | None = None,
     known_origin_data: bytes | None = None,
+    pool: PeerConnectionPool | None = None,
 ) -> MicroFetchResult:
     if micro_chunks <= 0:
         raise ValueError("micro_chunks must be positive")
     if chunk_size_bytes < 0:
         raise ValueError("chunk_size_bytes must be non-negative")
-    transport = transport or TcpDirectTransport()
+    close_pool = pool is None
+    if pool is None:
+        pool = PeerConnectionPool(transport=transport or TcpDirectTransport())
+    else:
+        pool.ensure_known(peers)
     p2p_results: dict[int, tuple[str, bytes]] = {}
     failed: dict[int, str] = {}
     selected = peers[:micro_chunks]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(selected))) as executor:
-        futures = {}
-        for micro_idx, peer in enumerate(selected):
-            key = ChunkKey(chunk_id=chunk_id, quality_idx=quality_idx, micro_idx=micro_idx)
-            future = executor.submit(transport.request, peer, key, micro_chunks, deadline_s)
-            futures[future] = (micro_idx, peer.client_id)
-        for future in concurrent.futures.as_completed(futures):
-            micro_idx, peer_id = futures[future]
-            try:
-                p2p_results[micro_idx] = (peer_id, future.result())
-            except Exception:
-                failed[micro_idx] = peer_id
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(selected))) as executor:
+            futures = {}
+            for micro_idx, peer in enumerate(selected):
+                key = ChunkKey(chunk_id=chunk_id, quality_idx=quality_idx, micro_idx=micro_idx)
+                future = executor.submit(pool.request, peer, key, micro_chunks, deadline_s)
+                futures[future] = (micro_idx, peer.client_id)
+            for future in concurrent.futures.as_completed(futures):
+                micro_idx, peer_id = futures[future]
+                try:
+                    p2p_results[micro_idx] = (peer_id, future.result())
+                except Exception:
+                    failed[micro_idx] = peer_id
+    finally:
+        if close_pool:
+            pool.close_all()
 
     parts: list[MicroFetchPart] = []
     assembled = []

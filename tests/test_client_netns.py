@@ -14,6 +14,8 @@ from swarm_abr.client.runner_netns import (
     bridge_netfilter_dry_run_note,
     disable_bridge_netfilter,
     format_commands,
+    parse_start_delays_s,
+    poisson_start_delays_s,
     restore_bridge_netfilter,
     run_experiment,
     topology_from_args,
@@ -104,7 +106,71 @@ def test_netns_runtime_commands_include_per_client_urls() -> None:
     assert "--ttl-s" not in client_commands[0]
     assert "--log-level" in client_commands[0]
     assert "info" in client_commands[0]
+    assert "--base-deadline-s" in client_commands[0]
+    assert "2.0" in client_commands[0]
     assert "--realtime" in client_commands[0]
+    assert "--upload-port" in client_commands[0]
+    assert "0" in client_commands[0]
+
+
+def test_netns_client_commands_can_use_explicit_start_delays() -> None:
+    commands = build_client_commands(NetnsTopology(clients=3, chunks=3, start_delays_s=(0.0, 0.25, 2.5)))
+    delays = [command[command.index("--start-delay-s") + 1] for command in commands]
+    assert delays == ["0.0", "0.25", "2.5"]
+
+
+def test_netns_runner_parses_poisson_arrivals_with_fixed_seed() -> None:
+    args = build_parser().parse_args(
+        [
+            "--dry-run",
+            "--clients",
+            "4",
+            "--arrival-process",
+            "poisson",
+            "--arrival-seed",
+            "7",
+            "--poisson-mean-interarrival-s",
+            "1.5",
+        ]
+    )
+    topology = topology_from_args(args)
+    assert topology.start_delays_s == poisson_start_delays_s(4, 1.5, 7)
+    assert topology.start_delays_s == pytest.approx((0.0, 0.5869723, 0.8322500, 2.4109934))
+
+
+def test_netns_runner_explicit_start_delays_override_arrival_process() -> None:
+    args = build_parser().parse_args(
+        [
+            "--dry-run",
+            "--clients",
+            "3",
+            "--arrival-process",
+            "poisson",
+            "--start-delays-s",
+            "0,2,3.5",
+        ]
+    )
+    topology = topology_from_args(args)
+    assert topology.start_delays_s == (0.0, 2.0, 3.5)
+
+
+def test_netns_runner_rejects_wrong_number_of_start_delays() -> None:
+    args = build_parser().parse_args(["--dry-run", "--clients", "3", "--start-delays-s", "0,1"])
+    with pytest.raises(ValueError, match="length must match"):
+        topology_from_args(args)
+
+
+def test_parse_start_delays_rejects_negative_values() -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        parse_start_delays_s("0,-1")
+
+
+def test_netns_client_commands_can_pin_upload_port() -> None:
+    commands = build_client_commands(NetnsTopology(clients=2, chunks=3, upload_port=12000))
+    assert len(commands) == 2
+    for command in commands:
+        upload_port_flag = command.index("--upload-port")
+        assert command[upload_port_flag + 1] == "12000"
 
 
 def test_netns_server_uses_real_default_bitrate_ladder() -> None:
@@ -220,6 +286,21 @@ def test_netns_runner_parses_disable_p2p() -> None:
     args = build_parser().parse_args(["--dry-run", "--disable-p2p"])
     topology = topology_from_args(args)
     assert topology.disable_p2p
+
+
+def test_netns_runner_parses_base_deadline() -> None:
+    args = build_parser().parse_args(["--dry-run", "--base-deadline-s", "0.8"])
+    topology = topology_from_args(args)
+    assert topology.base_deadline_s == 0.8
+    client_command = build_client_commands(topology)[0]
+    assert "--base-deadline-s" in client_command
+    assert client_command[client_command.index("--base-deadline-s") + 1] == "0.8"
+
+
+def test_netns_runner_parses_upload_port() -> None:
+    args = build_parser().parse_args(["--dry-run", "--upload-port", "12000"])
+    topology = topology_from_args(args)
+    assert topology.upload_port == 12000
 
 
 def test_netns_service_probe_commands_run_from_client_namespace() -> None:

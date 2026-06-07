@@ -1,11 +1,13 @@
+import socket
 import time
 
 from swarm_abr.client.client import ClientConfig, SwarmClient
-from swarm_abr.client.tracker_api import register_chunk, register_client
-from swarm_abr.client.runner import run_loopback_clients, start_local_runtime
+from swarm_abr.client.tracker_api import register_client
+from swarm_abr.client.runner import run_loopback_clients, start_local_runtime, upload_port_for_client
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.metrics import summarize_events
 from swarm_abr.net.origin import fetch_chunk, sizes_from_bitrates_kbps
+from swarm_abr.net.serve import ChunkStore, UploadService
 
 
 def test_swarm_client_cdn_only_has_zero_offload() -> None:
@@ -136,8 +138,12 @@ def test_later_clients_can_p2p_after_quality_ramp(tmp_path) -> None:
 
 
 def test_swarm_client_falls_back_to_cdn_when_peer_fails(capsys) -> None:
-    config = SwarmAbrConfig(w_incentive=20.0, base_deadline_s=0.1, micro_chunks=2, mab_initial_rate_mbps=5.0)
+    config = SwarmAbrConfig(w_incentive=20.0, base_deadline_s=0.0001, micro_chunks=2, mab_initial_rate_mbps=5.0)
     runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=config.ttl_s)
+    owner_store = ChunkStore(ttl_s=30.0)
+    owner_store.put(0, 0, fetch_chunk(runtime.origin_url, 0, 0))
+    owner = UploadService(owner_store, client_id="owner-1", token="owner-token", host="127.0.0.1", port=0)
+    owner.start()
     try:
         register_client(
             runtime.tracker_url,
@@ -145,9 +151,8 @@ def test_swarm_client_falls_back_to_cdn_when_peer_fails(capsys) -> None:
             "owner-1",
             "owner-token",
             0.0,
-            [{"type": "host", "ip": "127.0.0.1", "port": 1, "family": "ipv4"}],
+            [owner.candidate()],
         )
-        register_chunk(runtime.tracker_url, "s", "owner-1", "owner-token", 0, 0)
         client = SwarmClient(
             ClientConfig(
                 session_id="s",
@@ -176,6 +181,7 @@ def test_swarm_client_falls_back_to_cdn_when_peer_fails(capsys) -> None:
         assert "client_ddl_miss" in text
         assert "[WARN]" in text
     finally:
+        owner.stop()
         runtime.stop()
 
 
@@ -354,6 +360,51 @@ def test_swarm_client_advertises_reachable_address_when_bound_to_all_interfaces(
         runtime.stop()
 
 
+def test_run_loopback_clients_can_pin_upload_port_range(tmp_path) -> None:
+    base_port = _unused_tcp_port_range(2)
+    result = run_loopback_clients(
+        clients=2,
+        chunks=1,
+        out_dir=tmp_path,
+        p2p_enabled=False,
+        upload_port=base_port,
+        abr_config=SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0),
+    )
+    assert len(result.events) == 2
+
+
+def test_loopback_upload_port_helper_assigns_incrementing_ports() -> None:
+    assert upload_port_for_client(0, 3) == 0
+    assert upload_port_for_client(12100, 0) == 12100
+    assert upload_port_for_client(12100, 2) == 12102
+
+
+def test_swarm_client_uses_explicit_upload_port() -> None:
+    port = _unused_tcp_port()
+    config = SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0)
+    runtime = start_local_runtime("127.0.0.1", chunks=1, qualities=1, ttl_s=config.ttl_s)
+    try:
+        client = SwarmClient(
+            ClientConfig(
+                session_id="s",
+                client_id="client-0",
+                token="token-0",
+                tracker_url=runtime.tracker_url,
+                origin_url=runtime.origin_url,
+                chunks=1,
+                p2p_enabled=False,
+                upload_port=port,
+            ),
+            config,
+        )
+        client.run()
+        snapshot = runtime.tracker_state.snapshot()
+        candidates = snapshot["clients"][0]["candidates"]
+        assert candidates[0]["port"] == port
+    finally:
+        runtime.stop()
+
+
 def test_swarm_client_background_heartbeat_keeps_tracker_registration_alive() -> None:
     runtime = start_local_runtime(
         "127.0.0.1",
@@ -393,41 +444,24 @@ def test_swarm_client_background_heartbeat_keeps_tracker_registration_alive() ->
         runtime.stop()
 
 
-def test_swarm_client_reregisters_and_retries_register_chunk_after_expire() -> None:
-    runtime = start_local_runtime(
-        "127.0.0.1",
-        chunks=1,
-        qualities=1,
-        ttl_s=30.0,
-        client_timeout_s=0.05,
-        expire_interval_s=1.0,
-    )
-    try:
-        client = SwarmClient(
-            ClientConfig(
-                session_id="s",
-                client_id="client-0",
-                token="token-0",
-                tracker_url=runtime.tracker_url,
-                origin_url=runtime.origin_url,
-                chunks=1,
-                p2p_enabled=False,
-            ),
-            SwarmAbrConfig(p2p_enabled=False, w_incentive=0.0),
-        )
-        client._load_tracker_config()
-        client._load_origin_manifest()
-        client.upload.start()
-        from swarm_abr.net.candidates import upload_candidate_for_url
+def _unused_tcp_port() -> int:
+    return _unused_tcp_port_range(1)
 
-        client.advertised_candidate = upload_candidate_for_url(runtime.tracker_url, client.upload.port, client.upload.host)
-        client._register_with_tracker(reason="test")
-        time.sleep(0.08)
-        runtime.tracker_state.expire()
-        client._register_chunk_with_retry(0, 0)
-        snapshot = runtime.tracker_state.snapshot()
-        assert [row["client_id"] for row in snapshot["clients"]] == ["client-0"]
-        assert snapshot["chunks"][0]["chunk_id"] == 0
-    finally:
-        client.close()
-        runtime.stop()
+
+def _unused_tcp_port_range(count: int) -> int:
+    for base_port in range(20000, 65000 - count):
+        sockets = []
+        try:
+            for offset in range(count):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", base_port + offset))
+                sockets.append(sock)
+            return base_port
+        except OSError:
+            for sock in sockets:
+                sock.close()
+            continue
+        finally:
+            for sock in sockets:
+                sock.close()
+    raise RuntimeError("could not find an unused TCP port range")

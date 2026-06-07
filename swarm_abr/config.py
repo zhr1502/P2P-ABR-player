@@ -21,6 +21,8 @@ class SwarmAbrConfig:
     micro_chunks: int = 4
     ttl_s: float = 30.0
     swarm_size: int = 12
+    pool_size: int = 8
+    pool_refresh_interval_chunks: int = 1
     transport_mode: str = "tcp"
     sleep_interval_s: float = 0.5
     mab_exploration: float = 0.8
@@ -38,6 +40,10 @@ class SwarmAbrConfig:
             raise ValueError("micro_chunks must be positive")
         if self.ttl_s <= 0:
             raise ValueError("ttl_s must be positive")
+        if self.pool_size <= 0:
+            raise ValueError("pool_size must be positive")
+        if self.pool_refresh_interval_chunks <= 0:
+            raise ValueError("pool_refresh_interval_chunks must be positive")
         if self.transport_mode not in {"tcp", "udp"}:
             raise ValueError("transport_mode must be 'tcp' or 'udp'")
         if not self.p2p_enabled and not self.cdn_enabled:
@@ -78,6 +84,8 @@ def add_config_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--micro-chunks", type=int)
     parser.add_argument("--ttl-s", type=float)
     parser.add_argument("--swarm-size", type=int)
+    parser.add_argument("--pool-size", type=int)
+    parser.add_argument("--pool-refresh-interval-chunks", type=int)
     parser.add_argument("--transport-mode", choices=["tcp", "udp"])
     parser.add_argument("--sleep-interval-s", type=float)
     parser.add_argument("--mab-exploration", type=float)

@@ -24,9 +24,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--disable-p2p", action="store_true")
     parser.add_argument("--w-incentive", type=float, default=6.0)
+    parser.add_argument("--beta", type=float, default=SwarmAbrConfig.beta)
+    parser.add_argument("--eta-penalty", type=float, default=SwarmAbrConfig.eta_penalty)
     parser.add_argument("--base-deadline-s", type=float, default=2.0)
     parser.add_argument("--micro-chunks", type=int, default=SwarmAbrConfig.micro_chunks)
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
+    parser.add_argument("--pool-size", type=int, default=SwarmAbrConfig.pool_size)
+    parser.add_argument("--pool-refresh-interval-chunks", type=int, default=SwarmAbrConfig.pool_refresh_interval_chunks)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
     parser.add_argument("--realtime", action="store_true")
     parser.add_argument("--log-level", choices=["debug", "info", "warning", "error"], default="info")
@@ -38,9 +42,13 @@ def main(argv: list[str] | None = None) -> int:
     config = SwarmAbrConfig(
         p2p_enabled=not args.disable_p2p,
         w_incentive=args.w_incentive,
+        beta=args.beta,
+        eta_penalty=args.eta_penalty,
         base_deadline_s=args.base_deadline_s,
         micro_chunks=args.micro_chunks,
         swarm_size=args.swarm_size,
+        pool_size=args.pool_size,
+        pool_refresh_interval_chunks=args.pool_refresh_interval_chunks,
         mab_initial_rate_mbps=args.mab_initial_rate_mbps,
     )
     client = SwarmClient(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import signal
 import shutil
 import subprocess
@@ -52,6 +53,11 @@ class NetnsTopology:
     cdn_loss_pct: float = 0.0
     client_realtime: bool = True
     disable_p2p: bool = False
+    base_deadline_s: float = 2.0
+    abr_beta: float | None = None
+    abr_eta_penalty: float | None = None
+    upload_port: int = 0
+    start_delays_s: tuple[float, ...] | None = None
     bitrates_kbps: tuple[int, ...] = tuple(VIDEO_BITRATES_KBPS)
     chunk_duration_s: float = CHUNK_DURATION_S
     origin_bitrates_override: tuple[int, ...] | None = None
@@ -314,11 +320,15 @@ def build_client_commands(topology: NetnsTopology) -> list[list[str]]:
             "--chunks",
             str(topology.chunks),
             "--start-delay-s",
-            str(idx * topology.stagger_s),
+            str(_client_start_delay_s(topology, idx)),
             "--upload-host",
             client_ip,
+            "--upload-port",
+            str(topology.upload_port),
             "--out-dir",
             str(topology.out_dir / f"client-{idx}"),
+            "--base-deadline-s",
+            str(topology.base_deadline_s),
             "--log-level",
             topology.log_level,
         ]
@@ -326,9 +336,24 @@ def build_client_commands(topology: NetnsTopology) -> list[list[str]]:
             command.append("--realtime")
         if topology.disable_p2p:
             command.append("--disable-p2p")
+        if topology.abr_beta is not None:
+            command.extend(["--beta", str(topology.abr_beta)])
+        if topology.abr_eta_penalty is not None:
+            command.extend(["--eta-penalty", str(topology.abr_eta_penalty)])
         command.extend(topology.extra_client_args)
         commands.append(command)
     return commands
+
+
+def _client_start_delay_s(topology: NetnsTopology, idx: int) -> float:
+    if topology.start_delays_s is None:
+        return idx * topology.stagger_s
+    if len(topology.start_delays_s) != topology.clients:
+        raise ValueError("start_delays_s length must match clients")
+    delay_s = topology.start_delays_s[idx]
+    if delay_s < 0:
+        raise ValueError("start delays must be non-negative")
+    return delay_s
 
 
 def build_runtime_commands(topology: NetnsTopology) -> list[list[str]]:
@@ -659,6 +684,36 @@ def _format_bitrates(bitrates_kbps: tuple[int, ...] | list[int]) -> str:
     return ",".join(str(bitrate) for bitrate in bitrates_kbps)
 
 
+def parse_start_delays_s(value: str) -> tuple[float, ...]:
+    delays: list[float] = []
+    for raw in value.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        delay = float(item)
+        if delay < 0:
+            raise ValueError("--start-delays-s values must be non-negative")
+        delays.append(delay)
+    if not delays:
+        raise ValueError("--start-delays-s must contain at least one value")
+    return tuple(delays)
+
+
+def poisson_start_delays_s(clients: int, mean_interarrival_s: float, seed: int) -> tuple[float, ...]:
+    if clients <= 0:
+        raise ValueError("clients must be positive")
+    if mean_interarrival_s <= 0:
+        raise ValueError("mean interarrival time must be positive")
+    rng = random.Random(seed)
+    delays = [0.0]
+    current_s = 0.0
+    rate = 1.0 / mean_interarrival_s
+    for _ in range(1, clients):
+        current_s += rng.expovariate(rate)
+        delays.append(current_s)
+    return tuple(delays)
+
+
 def run_commands(commands: list[list[str]]) -> None:
     for command in commands:
         subprocess.run(command, check=True)
@@ -671,6 +726,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--chunks", type=int, help="number of chunks to run; defaults to origin manifest length or 8 synthetic chunks")
     parser.add_argument("--stagger-s", type=float, default=4.0)
+    parser.add_argument(
+        "--arrival-process",
+        choices=["stagger", "poisson"],
+        default="stagger",
+        help="client arrival process; stagger uses idx * --stagger-s, poisson uses exponential inter-arrivals",
+    )
+    parser.add_argument("--arrival-seed", type=int, default=20260607, help="fixed seed for Poisson client arrivals")
+    parser.add_argument(
+        "--poisson-mean-interarrival-s",
+        type=float,
+        default=1.0,
+        help="mean inter-arrival time for --arrival-process poisson",
+    )
+    parser.add_argument(
+        "--start-delays-s",
+        help="comma-separated explicit per-client start delays; overrides --arrival-process",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("results/netns_client"))
     parser.add_argument(
         "--startup-timeout-s",
@@ -684,6 +756,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not pass --realtime to swarm-client-standalone commands",
     )
     parser.add_argument("--disable-p2p", action="store_true", help="run all clients in CDN-only mode")
+    parser.add_argument("--base-deadline-s", type=float, default=2.0, help="base P2P deadline passed to each client")
+    parser.add_argument(
+        "--beta",
+        type=float,
+        default=None,
+        help="override ABR beta (eta capacity-shortfall scaler) for every client; naive_p2p uses 0",
+    )
+    parser.add_argument(
+        "--eta-penalty",
+        type=float,
+        default=None,
+        help="override ABR eta_penalty (constant P2P tax) for every client; naive_p2p uses 0",
+    )
+    parser.add_argument("--upload-port", type=int, default=0, help="TCP upload port inside each client namespace; 0 uses an ephemeral port")
     parser.add_argument("--qualities", type=int, help="number of quality levels to expose from the origin ladder")
     parser.add_argument("--bitrates-kbps", help="comma-separated bitrate ladder for origin bytes and client labels")
     parser.add_argument("--chunk-duration-s", type=float, default=CHUNK_DURATION_S)
@@ -730,8 +816,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
+    if args.clients <= 0:
+        raise ValueError("--clients must be positive")
     if args.origin_manifest is not None and args.origin_m4s_root is not None:
         raise ValueError("--origin-manifest and --origin-m4s-root are mutually exclusive")
+    if args.upload_port < 0 or args.upload_port > 65535:
+        raise ValueError("--upload-port must be in 0..65535")
+    if args.base_deadline_s <= 0:
+        raise ValueError("--base-deadline-s must be positive")
+    start_delays_s: tuple[float, ...] | None = None
+    if args.start_delays_s:
+        start_delays_s = parse_start_delays_s(args.start_delays_s)
+        if len(start_delays_s) != args.clients:
+            raise ValueError("--start-delays-s length must match --clients")
+    elif args.arrival_process == "poisson":
+        start_delays_s = poisson_start_delays_s(
+            args.clients,
+            args.poisson_mean_interarrival_s,
+            args.arrival_seed,
+        )
     requested_bitrates = parse_bitrates_kbps(args.bitrates_kbps) if args.bitrates_kbps else None
     origin_uses_m4s = args.origin_m4s_root is not None or (
         args.origin_manifest is not None and args.origin_manifest.is_dir()
@@ -761,6 +864,11 @@ def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
         expire_interval_s=args.expire_interval_s,
         client_realtime=not args.no_client_realtime,
         disable_p2p=args.disable_p2p,
+        base_deadline_s=args.base_deadline_s,
+        abr_beta=args.beta,
+        abr_eta_penalty=args.eta_penalty,
+        upload_port=args.upload_port,
+        start_delays_s=start_delays_s,
         bitrates_kbps=tuple(origin_ladder.bitrates_kbps),
         chunk_duration_s=origin_ladder.chunk_duration_s,
         origin_bitrates_override=tuple(requested_bitrates) if requested_bitrates is not None else None,

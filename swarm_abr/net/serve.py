@@ -50,6 +50,12 @@ class ChunkStore:
     def has(self, chunk_id: int, quality_idx: int, now_s: float | None = None) -> bool:
         return self.get(chunk_id, quality_idx, now_s) is not None
 
+    def qualities_for(self, chunk_id: int, now_s: float | None = None) -> list[int]:
+        now = time.time() if now_s is None else now_s
+        with self._lock:
+            self.expire(now)
+            return sorted(quality_idx for stored_chunk_id, quality_idx in self._chunks if stored_chunk_id == chunk_id)
+
     def expire(self, now_s: float | None = None) -> None:
         now = time.time() if now_s is None else now_s
         expired = [key for key, entry in self._chunks.items() if entry.expires_at_s <= now]
@@ -142,7 +148,6 @@ class UploadService:
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
 
     def _handle_conn(self, conn: socket.socket) -> None:
-        print("UploadService: connection from", conn.getpeername())
         with conn:
             conn.settimeout(10.0)
             while not self._stop.is_set():
@@ -163,6 +168,15 @@ class UploadService:
     def _handle_request(self, request: Mapping[str, object]) -> tuple[dict[str, object], bytes | None]:
         if request.get("type") == "ping":
             return {"status": "ok", "type": "pong", "client_id": self.client_id}, None
+        if request.get("type") == "have":
+            if request.get("token") != self.token:
+                raise PermissionError("invalid peer token")
+            chunk_id = int(request["chunk_id"])
+            return {
+                "status": "ok",
+                "chunk_id": chunk_id,
+                "qualities": self.store.qualities_for(chunk_id),
+            }, None
         if request.get("type") != "request_micro":
             raise ProtocolError("unknown request type")
         if request.get("token") != self.token:

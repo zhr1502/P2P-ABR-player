@@ -18,11 +18,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stagger-s", type=float, default=4.0)
     parser.add_argument("--out-dir", type=Path, default=Path("results/client_compare"))
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--upload-port", type=int, default=0, help="base TCP upload port; 0 lets each client bind an ephemeral port")
     parser.add_argument("--w-incentive", type=float, default=6.0)
     parser.add_argument("--base-deadline-s", type=float, default=2.0)
     parser.add_argument("--micro-chunks", type=int, default=SwarmAbrConfig.micro_chunks)
     parser.add_argument("--ttl-s", type=float, default=SwarmAbrConfig.ttl_s)
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
+    parser.add_argument("--pool-size", type=int, default=SwarmAbrConfig.pool_size)
+    parser.add_argument("--pool-refresh-interval-chunks", type=int, default=SwarmAbrConfig.pool_refresh_interval_chunks)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
     parser.add_argument("--bitrates-kbps", help="Comma-separated bitrate ladder for client labels and origin sizes.")
     parser.add_argument("--origin-manifest", type=Path, help="JSON/YAML/DASH/HLS manifest for synthetic origin sizes.")
@@ -41,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir / "cdn_only",
         p2p_enabled=False,
         host=args.host,
+        upload_port=args.upload_port,
         abr_config=SwarmAbrConfig(
             p2p_enabled=False,
             w_incentive=0.0,
@@ -48,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
             micro_chunks=args.micro_chunks,
             ttl_s=args.ttl_s,
             swarm_size=args.swarm_size,
+            pool_size=args.pool_size,
+            pool_refresh_interval_chunks=args.pool_refresh_interval_chunks,
             mab_initial_rate_mbps=args.mab_initial_rate_mbps,
         ),
         realtime=args.realtime,
@@ -64,12 +70,15 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir / "swarm_p2p",
         p2p_enabled=True,
         host=args.host,
+        upload_port=args.upload_port,
         abr_config=SwarmAbrConfig(
             w_incentive=args.w_incentive,
             base_deadline_s=args.base_deadline_s,
             micro_chunks=args.micro_chunks,
             ttl_s=args.ttl_s,
             swarm_size=args.swarm_size,
+            pool_size=args.pool_size,
+            pool_refresh_interval_chunks=args.pool_refresh_interval_chunks,
             mab_initial_rate_mbps=args.mab_initial_rate_mbps,
         ),
         realtime=args.realtime,

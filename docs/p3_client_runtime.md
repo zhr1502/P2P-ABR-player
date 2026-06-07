@@ -110,13 +110,14 @@ swarm-services --host 127.0.0.1 --tracker-port 9000 --origin-port 9100 --ttl-s 3
 3. 启动本地 `UploadService`，自动推导可达 upload candidate，向 Tracker 注册。
 4. 注册成功后启动后台 heartbeat 线程，下载或 sleep 很久时也会持续续租 Tracker client record。
 5. 每个 chunk 决策时从本地缓存的 Origin manifest 取当前 chunk 的质量阶梯大小。
-6. 从 Tracker 调 `get_chunk_peers()` 查询持有当前 chunk/quality 的 peer。
-7. 用 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
-8. 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
-9. 若选择 CDN，调用 `fetch_chunk()` 拉完整 chunk。
-10. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size()` 并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。
-11. 若选择 SLEEP，只推进虚拟/真实时间并消耗 buffer，不产生下载 event。
-12. 下载完成后写入本地 TTL `ChunkStore`，调用 `register_chunk()`，生成 event 行；如果 Tracker 返回 404，客户端会 re-register 并重试一次 `register_chunk()`。
+6. 每 `pool_refresh_interval_chunks` 个 chunk 从 Tracker 调 `/swarm` 获取近邻 peer，经 MAB 排序后保留前 `pool_size` 个长连接成员。
+7. 决策时对 pool members 发 `have(chunk_id)`，得到每个 quality 当前有哪些成员可提供。
+8. 用 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
+9. 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
+10. 若选择 CDN，调用 `fetch_chunk()` 拉完整 chunk。
+11. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。
+12. 若选择 SLEEP，只推进虚拟/真实时间并消耗 buffer，不产生下载 event。
+13. 下载完成后写入本地 TTL `ChunkStore`，供其它 peer 的 `have` 和 `request_micro` 查询；客户端主链路不再向 Tracker 注册 chunk。
 
 P2P deadline 使用：
 

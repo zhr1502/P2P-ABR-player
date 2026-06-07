@@ -91,6 +91,7 @@ def run_loopback_clients(
     out_dir: Path = Path("results/client_loopback"),
     p2p_enabled: bool = True,
     host: str = "127.0.0.1",
+    upload_port: int = 0,
     abr_config: SwarmAbrConfig | None = None,
     realtime: bool = False,
     bitrates_kbps: list[int] | tuple[int, ...] | None = None,
@@ -103,6 +104,10 @@ def run_loopback_clients(
         raise ValueError("clients must be positive")
     if chunks is not None and chunks <= 0:
         raise ValueError("chunks must be positive")
+    if upload_port < 0 or upload_port > 65535:
+        raise ValueError("upload_port must be in 0..65535")
+    if upload_port and upload_port + clients - 1 > 65535:
+        raise ValueError("upload_port range exceeds 65535")
     config = abr_config or SwarmAbrConfig(w_incentive=6.0, mab_initial_rate_mbps=5.0, base_deadline_s=2.0)
     requested_bitrates = list(bitrates_kbps or VIDEO_BITRATES_KBPS)
     origin_uses_m4s = origin_m4s_root is not None or (origin_manifest is not None and origin_manifest.is_dir())
@@ -143,6 +148,7 @@ def run_loopback_clients(
                     start_delay_s=idx * stagger_s,
                     p2p_enabled=p2p_enabled,
                     upload_host=host,
+                    upload_port=upload_port_for_client(upload_port, idx),
                     chunk_duration_s=runtime.chunk_duration_s,
                     realtime=realtime,
                     stop_upload_on_finish=False,
@@ -183,6 +189,12 @@ def run_loopback_clients(
     return ClientRunResult(events=events, metrics=metrics, summary=summary, out_dir=out_dir)
 
 
+def upload_port_for_client(base_port: int, client_idx: int) -> int:
+    if base_port == 0:
+        return 0
+    return base_port + client_idx
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run local end-to-end Swarm-ABR Python clients.")
     parser.add_argument("--clients", type=int, default=4)
@@ -190,12 +202,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stagger-s", type=float, default=4.0)
     parser.add_argument("--out-dir", type=Path, default=Path("results/client_loopback"))
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--upload-port", type=int, default=0, help="base TCP upload port; 0 lets each client bind an ephemeral port")
     parser.add_argument("--disable-p2p", action="store_true")
     parser.add_argument("--w-incentive", type=float, default=6.0)
     parser.add_argument("--base-deadline-s", type=float, default=2.0)
     parser.add_argument("--micro-chunks", type=int, default=SwarmAbrConfig.micro_chunks)
     parser.add_argument("--ttl-s", type=float, default=SwarmAbrConfig.ttl_s, help="tracker chunk TTL advertised to clients")
     parser.add_argument("--swarm-size", type=int, default=SwarmAbrConfig.swarm_size)
+    parser.add_argument("--pool-size", type=int, default=SwarmAbrConfig.pool_size)
+    parser.add_argument("--pool-refresh-interval-chunks", type=int, default=SwarmAbrConfig.pool_refresh_interval_chunks)
     parser.add_argument("--mab-initial-rate-mbps", type=float, default=5.0)
     parser.add_argument("--bitrates-kbps", help="Comma-separated bitrate ladder for client labels and origin sizes.")
     parser.add_argument("--origin-manifest", type=Path, help="JSON/YAML/DASH/HLS manifest for synthetic origin sizes.")
@@ -214,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         micro_chunks=args.micro_chunks,
         ttl_s=args.ttl_s,
         swarm_size=args.swarm_size,
+        pool_size=args.pool_size,
+        pool_refresh_interval_chunks=args.pool_refresh_interval_chunks,
         mab_initial_rate_mbps=args.mab_initial_rate_mbps,
         p2p_enabled=not args.disable_p2p,
     )
@@ -225,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         p2p_enabled=not args.disable_p2p,
         host=args.host,
+        upload_port=args.upload_port,
         abr_config=config,
         realtime=args.realtime,
         bitrates_kbps=bitrates,

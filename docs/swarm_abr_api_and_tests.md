@@ -46,14 +46,15 @@ P3 Python 客户端链路如下：
 SwarmClient.run()
   -> tracker_api.register_client()
   -> 启动时: fetch_origin_manifest()
-  -> 每个 chunk: manifest chunk sizes + tracker_api.get_chunk_peers()
+  -> 每个 chunk: manifest chunk sizes + tracker_api.get_swarm()
+  -> PeerConnectionPool.set_members() + pool.have(chunk_id)
   -> UcbPeerSelector.eta_global()
   -> SwarmAbrState
   -> SwarmBolaPolicy.select()
   -> CDN: fetch_chunk()
-     P2P: fetch_chunk_via_peers_with_size()
+     P2P: fetch_chunk_via_peers_with_size(..., pool=...)
      SLEEP: 消耗 buffer 并推进虚拟/真实时间
-  -> ChunkStore.put() + tracker_api.register_chunk()
+  -> ChunkStore.put()
   -> event DataFrame
   -> write_outputs() / plot_timeseries()
 ```
@@ -290,8 +291,9 @@ P2 网络层位于 `swarm_abr/net/`，详细运行方法见 `docs/p2_runtime.md`
 - `Candidate`, `PeerInfo`, `ChunkKey`：Tracker 与 transport 共用的 peer/candidate/chunk 数据模型。
 - `TrackerState`：内存态 Tracker，提供 `join()`、`register()`、`heartbeat()`、`register_chunk()`、`swarm()`、`chunk_peers()`、`expire()`、`start_expirer()`、`stop_expirer()`。`join()` 为播放器式客户端签发 `session_id/client_id/token`；运行入口会调用 `start_expirer()` 启动后台清理循环；`ttl_s` 控制 chunk 记录过期，`client_timeout_s` 控制没有 heartbeat 的客户端过期，客户端过期时会同步删除其拥有的 chunk 记录。
 - `create_tracker_app(state)`：把 `TrackerState` 包装为 HTTP JSON handler。
-- `ChunkStore`：TTL chunk 缓存，提供 `put()`、`get()`、`micro()`、`manifest()`。
-- `UploadService`：客户端侧 TCP 上传服务，提供 `start()`、`stop()`、`candidate()`、`candidate_for_host()`；真实 `SwarmClient` 会把 bind 地址和注册给 Tracker 的 candidate 地址分开处理。
+- `ChunkStore`：TTL chunk 缓存，提供 `put()`、`get()`、`micro()`、`qualities_for()`、`manifest()`。
+- `UploadService`：客户端侧 TCP 上传服务，提供 `start()`、`stop()`、`candidate()`、`candidate_for_host()`；真实 `SwarmClient` 会把 bind 地址和注册给 Tracker 的 candidate 地址分开处理。请求支持 `have` 与 `request_micro`，`have` 用于查询某个 chunk 当前可提供的 quality。
+- `PeerConnectionPool`：长生命周期 TCP 连接池，维护 `/swarm` 近邻成员、per-peer lock、复用 socket、`have()` 查询和 `request()` 取数；同一 peer 上并发请求会串行复用单 socket，陈旧复用连接会重连重试一次。
 - `upload_candidate_for_url()`：根据客户端到 Tracker/Origin URL 的本地出接口自动推导 peer 应该连接的 upload candidate 地址，避免把 `0.0.0.0` 这类 bind-only 地址注册给 Tracker。
 - `TcpDirectTransport`：可靠 TCP 请求器，提供 `connect()`、`request()`。
 - `OriginServer`、`build_origin_store()`、`m4s_origin_store()`、`load_origin_manifest()`、`fetch_origin_manifest()`、`fetch_chunk()`、`fetch_chunk_range()`、`fetch_chunk_sizes()`：轻量 CDN origin、按码率/manifest 构造 synthetic chunk bytes，或从 `Manifest.mpd`/`manifest.json` + `videoN/*.m4s` 目录读取真实分片；启动时缓存真实分片 size 表，并通过 `/manifest` 向客户端下发合法 bitrate ladder、chunk duration 和所有 chunk size；整 chunk/range 拉取仍走统一 `/chunk` 接口。`.m4s` 输入未指定 chunk 数时会暴露各质量目录共同可用的全部 numeric 分片。
@@ -332,14 +334,15 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
 - 每个 chunk 的关键行为：
   - 启动时 `fetch_origin_manifest()` 从 origin 获取合法 bitrate ladder、chunk duration 和所有 chunk size。
   - 注册 Tracker 后启动后台 heartbeat，按 `client_timeout_s` 自动续租，避免长时间下载或 sleep 导致 Tracker 主动 expire 当前 client。
+  - 每个 chunk-step 同步刷新 pool membership：从 `/swarm` 获取近邻 peer，经 MAB 排序后保留 `pool_size` 个 members。
+  - 决策阶段对 members 发 `have(chunk_id)`，由 peer 的本地 `ChunkStore` 返回可用 quality 列表。
   - 每个 chunk 决策时从已缓存的 Origin manifest 取质量阶梯大小。
-  - `get_chunk_peers()` 查询当前 chunk/quality 的 peer。
   - `UcbPeerSelector.eta_global()` 计算 P2P 风险膨胀系数。
   - 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
   - `Source.CDN` 用 `fetch_chunk()` 拉 origin。
-  - `Source.P2P` 用 `fetch_chunk_via_peers_with_size()` 并发拉 micro-chunk，失败或 deadline 超时的片段走 CDN fallback。
+  - `Source.P2P` 用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk，失败或 deadline 超时的片段走 CDN fallback。
   - `Source.SLEEP` 只推进时间并消耗 buffer，不产生下载 event。
-  - 下载完成后写入本地 `ChunkStore`，调用 `register_chunk()`，记录 QoE/rebuffer/offload 事件；如果 `register_chunk()` 因 client 已过期收到 404，会 re-register 并 retry 一次。
+  - 下载完成后写入本地 `ChunkStore`，记录 QoE/rebuffer/offload 事件；本地 store 同时服务其它 peer 的 `have` 与 `request_micro`。
 - P2P deadline 公式为 `base_deadline_s * (1 + ln(1 + buffer_s))`。
 
 `ClientRunResult`
@@ -354,16 +357,16 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
   - `register_client(...) -> PeerInfo`
   - `join_session(...) -> dict[str, str]`：调用 Tracker `/join`，获取自动签发的 `session_id/client_id/token`。
   - `heartbeat(...) -> None`
-  - `register_chunk(...) -> None`
+  - `register_chunk(...) -> None`：保留的 Tracker chunk registry helper，当前真实 client 主链路不再调用。
   - `get_tracker_config(...) -> dict[str, float]`：读取 Tracker 下发的 `ttl_s` 和 `client_timeout_s`；真实客户端用它统一本地 `ChunkStore` TTL。
-  - `get_swarm(...) -> list[PeerInfo]`：保留的 playhead 近邻发现接口，当前 client 主链路不调用。
-  - `get_chunk_peers(...) -> list[PeerInfo]`：当前 client 主链路用于获取拥有目标 chunk/quality 的 peer candidates。
+  - `get_swarm(...) -> list[PeerInfo]`：当前 client 主链路用于发现 pool 候选 peer。
+  - `get_chunk_peers(...) -> list[PeerInfo]`：保留的 Tracker chunk owner 查询 helper，当前真实 client 主链路不再调用。
 
 `run_loopback_clients()`
 
 - 启动本地 `TrackerState` HTTP server 和 synthetic `OriginServer`，再运行 N 个 `SwarmClient`。
 - 默认参数：loopback host `127.0.0.1`、`clients=4`、`stagger_s=4`；synthetic origin 默认 8 个 chunk，`.m4s` origin 未指定 `--chunks` 时使用全部可用分片。
-- CLI 支持 `--micro-chunks`、`--ttl-s`、`--swarm-size`、`--base-deadline-s`、`--w-incentive` 等 P3 运行参数；其中 `--ttl-s` 用于本地 Tracker，并通过 Tracker `/config` 下发给客户端。
+- CLI 支持 `--micro-chunks`、`--ttl-s`、`--swarm-size`、`--pool-size`、`--pool-refresh-interval-chunks`、`--base-deadline-s`、`--w-incentive` 等 P3 运行参数；其中 `--ttl-s` 用于本地 Tracker，并通过 Tracker `/config` 下发给客户端。
 - 写出 `events.csv`、`metrics.csv`、`summary.json` 和 `plots/`。
 - CLI 入口：`swarm-client-loopback`。
 
