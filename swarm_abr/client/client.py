@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from swarm_abr.net.pool import PeerConnectionPool
 from swarm_abr.net.runtime_logging import configure_event_logger, log_event
 from swarm_abr.net.serve import ChunkStore, UploadService
 from swarm_abr.net.transport import TcpDirectTransport, create_transport
-from swarm_abr.peers import UcbPeerSelector
+from swarm_abr.peers import CdnBandwidthEstimator, UcbPeerSelector
 from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy, select_with_quality_peers
 from swarm_abr.client.tracker_api import (
     get_swarm,
@@ -89,6 +90,12 @@ class SwarmClient:
             exploration=self.abr_config.mab_exploration,
             failure_penalty=self.abr_config.mab_failure_penalty,
         )
+        self.cdn_estimator = CdnBandwidthEstimator(
+            window=self.abr_config.cdn_estimator_window,
+            initial_mbps=self.abr_config.mab_initial_rate_mbps,
+        )
+        self.chunks_since_cdn_sample = 0
+        self.cdn_probe_pending = False
         self.buffer_s = 0.0
         self.chunk_id = 0
         self.last_quality_idx = 0
@@ -120,6 +127,8 @@ class SwarmClient:
             base_deadline_s=self.abr_config.base_deadline_s,
             micro_chunks=self.abr_config.micro_chunks,
             pool_size=self.abr_config.pool_size,
+            cdn_estimator_window=self.abr_config.cdn_estimator_window,
+            cdn_probe_interval_chunks=self.abr_config.cdn_probe_interval_chunks,
             q_max_s=self.abr_config.q_max_s,
         )
 
@@ -205,6 +214,8 @@ class SwarmClient:
             buffer_s=self.buffer_s,
             peers=peer_count,
             sleep_s=decision.sleep_s,
+            cdn_bandwidth_mbps=self.cdn_estimator.estimate_mbps(),
+            cdn_probe_pending=self.cdn_probe_pending,
         )
         if decision.should_sleep:
             self._sleep_buffer(decision.sleep_s)
@@ -272,6 +283,7 @@ class SwarmClient:
             chunk_size_bytes=chunk_size_bytes,
         )
         start = time.monotonic()
+        probe_micro_idx = self._cdn_probe_micro_idx()
         result = fetch_chunk_via_peers_with_size(
             peers,
             self.client_config.origin_url,
@@ -281,8 +293,20 @@ class SwarmClient:
             micro_chunks=self.abr_config.micro_chunks,
             deadline_s=deadline_s,
             pool=self.pool,
+            cdn_probe_micro_idx=probe_micro_idx,
         )
         elapsed = max(time.monotonic() - start, 1e-6)
+        if probe_micro_idx is not None:
+            log_event(
+                self.logger,
+                "client_cdn_probe",
+                level="debug",
+                client_id=self.client_config.client_id,
+                chunk_id=self.chunk_id,
+                quality_idx=quality_idx,
+                micro_idx=probe_micro_idx,
+                cdn_bytes=sum(part.bytes for part in result.parts if part.probe),
+            )
         if result.ddl_fallbacks:
             fallback_peer_ids = ",".join(
                 part.peer_id or "none"
@@ -320,6 +344,7 @@ class SwarmClient:
         buffer_after = min(uncapped_buffer_after, self.abr_config.q_max_s)
         previous_bitrate = self.bitrates_kbps[self.last_quality_idx]
         bitrate = self.bitrates_kbps[quality_idx]
+        cdn_samples = self._observe_cdn_samples(source, result, download_s)
         qoe = quality_reward(
             bitrate,
             previous_bitrate,
@@ -331,6 +356,7 @@ class SwarmClient:
         if self._chunk_sink is not None:
             self._chunk_sink(self.chunk_id, quality_idx, result.data)
         throughput = len(result.data) * 8.0 / 1_000_000.0 / max(download_s, 1e-9)
+        source_breakdown = _source_breakdown(result)
         self.throughput_history_mbps.append(throughput)
         self.events.append(
             {
@@ -344,6 +370,7 @@ class SwarmClient:
                 "chunk_size_bytes": len(result.data),
                 "cdn_bytes": result.cdn_bytes,
                 "p2p_bytes": result.p2p_bytes,
+                "source_breakdown_json": json.dumps(source_breakdown, sort_keys=True),
                 "download_duration_s": download_s,
                 "measured_throughput_mbps": throughput,
                 "buffer_before_s": buffer_before,
@@ -351,6 +378,8 @@ class SwarmClient:
                 "sleep_s": sleep_s,
                 "rebuffer_s": rebuffer_s,
                 "ddl_fallback": result.ddl_fallbacks > 0,
+                "cdn_probe": any(part.probe for part in result.parts),
+                "cdn_bandwidth_mbps": self.cdn_estimator.estimate_mbps(),
                 "p2p_success": result.p2p_bytes == len(result.data) and result.cdn_bytes == 0,
                 "qoe": qoe,
             }
@@ -373,6 +402,10 @@ class SwarmClient:
             sleep_s=sleep_s,
             rebuffer_s=rebuffer_s,
             ddl_fallbacks=result.ddl_fallbacks,
+            cdn_samples=cdn_samples,
+            cdn_bandwidth_mbps=self.cdn_estimator.estimate_mbps(),
+            chunks_since_cdn_sample=self.chunks_since_cdn_sample,
+            cdn_probe_pending=self.cdn_probe_pending,
             qoe=qoe,
         )
         self.buffer_s = buffer_after
@@ -389,7 +422,7 @@ class SwarmClient:
         def eta_for_quality(quality_idx: int, peers: list[PeerInfo]) -> float:
             candidate_ids = [_peer_key(peer.client_id) for peer in peers]
             return self.mab.eta_global(
-                target_bitrate_mbps=state.bitrate_mbps(quality_idx),
+                cdn_bandwidth_mbps=self.cdn_estimator.estimate_mbps(),
                 top_n=self.abr_config.micro_chunks,
                 beta=self.abr_config.beta,
                 penalty=self.abr_config.eta_penalty,
@@ -407,6 +440,30 @@ class SwarmClient:
 
     def _deadline(self) -> float:
         return self.abr_config.base_deadline_s * (1.0 + math.log1p(max(self.buffer_s, 0.0)))
+
+    def _cdn_probe_micro_idx(self) -> int | None:
+        if not self.cdn_probe_pending or not self.abr_config.cdn_enabled:
+            return None
+        return max(0, self.abr_config.micro_chunks - 1)
+
+    def _observe_cdn_samples(self, source: Source, result: MicroFetchResult, download_s: float) -> int:
+        samples = 0
+        for part in result.parts:
+            if part.source != Source.CDN.value or part.bytes <= 0 or part.download_s <= 0:
+                continue
+            self.cdn_estimator.observe_transfer(part.bytes, part.download_s)
+            samples += 1
+        if samples == 0 and result.cdn_bytes > 0:
+            self.cdn_estimator.observe_transfer(result.cdn_bytes, download_s)
+            samples += 1
+        if result.cdn_bytes > 0:
+            self.chunks_since_cdn_sample = 0
+            self.cdn_probe_pending = False
+        else:
+            self.chunks_since_cdn_sample += 1
+            if self.chunks_since_cdn_sample >= self.abr_config.cdn_probe_interval_chunks:
+                self.cdn_probe_pending = True
+        return samples
 
     def _refresh_pool(self) -> None:
         if self.pool is None:
@@ -644,3 +701,20 @@ def _numeric_client_id(client_id: str) -> int:
 
 def _peer_key(peer_id: str) -> int:
     return _numeric_client_id(peer_id)
+
+
+def _source_breakdown(result: MicroFetchResult) -> dict[str, int]:
+    breakdown: dict[str, int] = {}
+    for part in result.parts:
+        if part.source == Source.CDN.value:
+            key = "CDN"
+        else:
+            key = part.peer_id or "P2P"
+        breakdown[key] = breakdown.get(key, 0) + int(part.bytes)
+    accounted = sum(breakdown.values())
+    if accounted < len(result.data):
+        if result.cdn_bytes:
+            breakdown["CDN"] = breakdown.get("CDN", 0) + int(result.cdn_bytes)
+        if result.p2p_bytes:
+            breakdown["P2P"] = breakdown.get("P2P", 0) + int(result.p2p_bytes)
+    return breakdown

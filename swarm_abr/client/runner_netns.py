@@ -12,8 +12,12 @@ from dataclasses import dataclass, field
 from typing import BinaryIO
 from pathlib import Path
 
+import pandas as pd
+
 from swarm_abr.constants import CHUNK_DURATION_S, VIDEO_BITRATES_KBPS
+from swarm_abr.metrics import write_outputs
 from swarm_abr.net.origin import parse_bitrates_kbps, resolve_origin_ladder
+from swarm_abr.plotting import plot_timeseries
 
 
 BRIDGE_NETFILTER_PATHS = (
@@ -25,6 +29,37 @@ TRACKER_COMMAND = "swarm-tracker"
 ORIGIN_COMMAND = "swarm-origin"
 CLIENT_COMMAND = "swarm-client-standalone"
 PYTHON_COMMAND = "python"
+
+
+@dataclass(frozen=True)
+class ClientNetworkProfile:
+    upload_mbit: int
+    delay_ms: int
+    loss_pct: float
+    label: str = "custom"
+
+
+CLIENT_NETWORK_MIX_SPECS: dict[str, tuple[tuple[str, int, int, int, float], ...]] = {
+    "mix-a": (
+        ("fast", 12, 20, 10, 0.0),
+        ("slow", 12, 3, 40, 1.0),
+    ),
+    "mix-b": (
+        ("fiber", 6, 30, 5, 0.0),
+        ("home", 12, 10, 20, 0.3),
+        ("weak_mobile", 6, 2, 60, 2.0),
+    ),
+    "mix-c": (
+        ("normal", 21, 15, 15, 0.2),
+        ("straggler", 3, 12, 100, 4.0),
+    ),
+    "mix-d": (
+        ("delay_5ms", 6, 15, 5, 0.0),
+        ("delay_20ms", 6, 15, 20, 0.0),
+        ("delay_40ms", 6, 15, 40, 0.0),
+        ("delay_80ms", 6, 15, 80, 0.0),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -48,12 +83,16 @@ class NetnsTopology:
     client_upload_mbit: int = 20
     client_delay_ms: int = 20
     client_loss_pct: float = 0.0
+    client_profiles: tuple[ClientNetworkProfile, ...] | None = None
+    client_network_order: str = "block"
+    client_network_seed: int = 20260608
     cdn_egress_mbit: int = 100
     cdn_delay_ms: int = 0
     cdn_loss_pct: float = 0.0
     client_realtime: bool = True
     disable_p2p: bool = False
     base_deadline_s: float = 2.0
+    abr_w_incentive: float | None = None
     abr_beta: float | None = None
     abr_eta_penalty: float | None = None
     upload_port: int = 0
@@ -207,6 +246,7 @@ def build_netns_commands(topology: NetnsTopology) -> list[list[str]]:
         v_host = f"abr-v{idx}h"
         v_peer = f"abr-v{idx}p"
         client_ip = f"10.88.0.{idx + 10}"
+        profile = client_network_profile(topology, idx)
         commands.extend(
             [
                 ["ip", "netns", "add", ns],
@@ -230,15 +270,30 @@ def build_netns_commands(topology: NetnsTopology) -> list[list[str]]:
                     "root",
                     "netem",
                     "delay",
-                    f"{topology.client_delay_ms}ms",
+                    f"{profile.delay_ms}ms",
                     "loss",
-                    f"{topology.client_loss_pct}%",
+                    f"{profile.loss_pct}%",
                     "rate",
-                    f"{topology.client_upload_mbit}mbit",
+                    f"{profile.upload_mbit}mbit",
                 ],
             ]
         )
     return commands
+
+
+def client_network_profile(topology: NetnsTopology, idx: int) -> ClientNetworkProfile:
+    if idx < 0 or idx >= topology.clients:
+        raise IndexError("client index out of range")
+    if topology.client_profiles is None:
+        return ClientNetworkProfile(
+            upload_mbit=topology.client_upload_mbit,
+            delay_ms=topology.client_delay_ms,
+            loss_pct=topology.client_loss_pct,
+            label="uniform",
+        )
+    if len(topology.client_profiles) != topology.clients:
+        raise ValueError("client_profiles length must match clients")
+    return topology.client_profiles[idx]
 
 
 def build_server_commands(topology: NetnsTopology) -> list[list[str]]:
@@ -336,6 +391,8 @@ def build_client_commands(topology: NetnsTopology) -> list[list[str]]:
             command.append("--realtime")
         if topology.disable_p2p:
             command.append("--disable-p2p")
+        if topology.abr_w_incentive is not None:
+            command.extend(["--w-incentive", str(topology.abr_w_incentive)])
         if topology.abr_beta is not None:
             command.extend(["--beta", str(topology.abr_beta)])
         if topology.abr_eta_penalty is not None:
@@ -530,6 +587,8 @@ def run_experiment(topology: NetnsTopology) -> int:
         ]
         managed_processes.extend(client_processes)
         failures = _wait_for_clients(client_processes)
+        if not failures:
+            write_combined_outputs(topology)
         return 1 if failures else 0
     except KeyboardInterrupt:
         return 130 if interrupted else 1
@@ -665,6 +724,45 @@ def build_cleanup_commands(topology: NetnsTopology) -> list[list[str]]:
     return commands
 
 
+def write_combined_outputs(topology: NetnsTopology) -> None:
+    frames: list[pd.DataFrame] = []
+    for idx in range(topology.clients):
+        events_path = topology.out_dir / f"client-{idx}" / "events.csv"
+        if not events_path.is_file():
+            continue
+        frame = pd.read_csv(events_path)
+        frame["client_profile"] = client_network_profile(topology, idx).label
+        frames.append(frame)
+    if not frames:
+        return
+    events = pd.concat(frames, ignore_index=True)
+    sort_columns = [column for column in ("timestamp_s", "client_id", "chunk_id") if column in events]
+    if sort_columns:
+        events = events.sort_values(sort_columns)
+    write_outputs(events, topology.out_dir)
+    plot_timeseries(events, topology.out_dir / "plots")
+    write_client_network_profiles(topology)
+
+
+def write_client_network_profiles(topology: NetnsTopology) -> Path:
+    topology.out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for idx in range(topology.clients):
+        profile = client_network_profile(topology, idx)
+        rows.append(
+            {
+                "client_id": f"client-{idx}",
+                "profile": profile.label,
+                "upload_mbit": profile.upload_mbit,
+                "delay_ms": profile.delay_ms,
+                "loss_pct": profile.loss_pct,
+            }
+        )
+    path = topology.out_dir / "client_network_profiles.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
 def build_experiment_plan(topology: NetnsTopology) -> list[list[str]]:
     return [
         *build_netns_commands(topology),
@@ -682,6 +780,113 @@ def format_commands(commands: list[list[str]]) -> str:
 
 def _format_bitrates(bitrates_kbps: tuple[int, ...] | list[int]) -> str:
     return ",".join(str(bitrate) for bitrate in bitrates_kbps)
+
+
+def expand_client_network_mix(name: str, clients: int) -> tuple[ClientNetworkProfile, ...]:
+    key = _normalize_mix_name(name)
+    if key not in CLIENT_NETWORK_MIX_SPECS:
+        raise ValueError(f"unknown client network mix: {name}")
+    profiles: list[ClientNetworkProfile] = []
+    for label, count, upload_mbit, delay_ms, loss_pct in CLIENT_NETWORK_MIX_SPECS[key]:
+        profiles.extend(
+            ClientNetworkProfile(
+                upload_mbit=upload_mbit,
+                delay_ms=delay_ms,
+                loss_pct=loss_pct,
+                label=label,
+            )
+            for _ in range(count)
+        )
+    if len(profiles) != clients:
+        raise ValueError(f"--client-network-mix {key} defines {len(profiles)} clients; got --clients {clients}")
+    return tuple(profiles)
+
+
+def order_client_network_profiles(
+    profiles: tuple[ClientNetworkProfile, ...],
+    order: str,
+    seed: int,
+) -> tuple[ClientNetworkProfile, ...]:
+    normalized = order.strip().lower()
+    if normalized == "block":
+        return profiles
+    if normalized != "shuffle":
+        raise ValueError("--client-network-order must be block or shuffle")
+    shuffled = list(profiles)
+    random.Random(seed).shuffle(shuffled)
+    return tuple(shuffled)
+
+
+def parse_client_network_profiles(value: str) -> tuple[ClientNetworkProfile, ...]:
+    profiles: list[ClientNetworkProfile] = []
+    for raw_group in value.replace(";", ",").split(","):
+        group = raw_group.strip()
+        if not group:
+            continue
+        label = "custom"
+        if ":" in group:
+            raw_label, group = group.split(":", 1)
+            label = raw_label.strip() or label
+        count = 1
+        if "x" in group:
+            raw_count, group = group.split("x", 1)
+            count = int(raw_count.strip())
+            if count <= 0:
+                raise ValueError("client network profile counts must be positive")
+        upload, delay, loss = _parse_client_network_triplet(group)
+        profiles.extend(ClientNetworkProfile(upload, delay, loss, label=label) for _ in range(count))
+    if not profiles:
+        raise ValueError("--client-network-profiles must contain at least one profile")
+    return tuple(profiles)
+
+
+def _parse_client_network_triplet(value: str) -> tuple[int, int, float]:
+    parts = [part.strip() for part in value.split("/")]
+    if len(parts) != 3:
+        raise ValueError("client network profiles must use upload_mbit/delay_ms/loss_pct")
+    upload_mbit = _parse_int_with_suffix(parts[0], "mbit", "upload rate")
+    delay_ms = _parse_int_with_suffix(parts[1], "ms", "delay")
+    loss_pct = _parse_float_with_suffix(parts[2], "%", "loss")
+    if upload_mbit <= 0:
+        raise ValueError("client upload rates must be positive")
+    if delay_ms < 0:
+        raise ValueError("client delays must be non-negative")
+    if loss_pct < 0:
+        raise ValueError("client loss percentages must be non-negative")
+    return upload_mbit, delay_ms, loss_pct
+
+
+def _parse_int_with_suffix(value: str, suffix: str, label: str) -> int:
+    normalized = value.strip().lower()
+    if normalized.endswith(suffix):
+        normalized = normalized[: -len(suffix)]
+    try:
+        return int(normalized)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {value}") from exc
+
+
+def _parse_float_with_suffix(value: str, suffix: str, label: str) -> float:
+    normalized = value.strip().lower()
+    if normalized.endswith(suffix):
+        normalized = normalized[: -len(suffix)]
+    try:
+        return float(normalized)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {value}") from exc
+
+
+def _normalize_mix_name(name: str) -> str:
+    normalized = name.strip().lower().replace("_", "-")
+    if normalized in {"a", "mixa"}:
+        return "mix-a"
+    if normalized in {"b", "mixb"}:
+        return "mix-b"
+    if normalized in {"c", "mixc"}:
+        return "mix-c"
+    if normalized in {"d", "mixd"}:
+        return "mix-d"
+    return normalized
 
 
 def parse_start_delays_s(value: str) -> tuple[float, ...]:
@@ -758,6 +963,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-p2p", action="store_true", help="run all clients in CDN-only mode")
     parser.add_argument("--base-deadline-s", type=float, default=2.0, help="base P2P deadline passed to each client")
     parser.add_argument(
+        "--w-incentive",
+        type=float,
+        default=None,
+        help="override ABR P2P incentive W for every client",
+    )
+    parser.add_argument(
         "--beta",
         type=float,
         default=None,
@@ -808,6 +1019,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="client namespace egress loss percentage; --loss-pct is kept as an alias",
     )
+    parser.add_argument(
+        "--client-network-mix",
+        choices=sorted(CLIENT_NETWORK_MIX_SPECS),
+        help="built-in per-client network mix; mix-a/mix-b use video_sizes, mix-c/mix-d use pensieve",
+    )
+    parser.add_argument(
+        "--client-network-profiles",
+        help=(
+            "explicit per-client upload/delay/loss profiles, e.g. "
+            "'fast:12x20mbit/10ms/0%,slow:12x3mbit/40ms/1%'"
+        ),
+    )
+    parser.add_argument(
+        "--client-network-order",
+        choices=["block", "shuffle"],
+        default="block",
+        help="how to assign expanded client network profiles to client ids",
+    )
+    parser.add_argument(
+        "--client-network-shuffle",
+        action="store_true",
+        help="alias for --client-network-order shuffle",
+    )
+    parser.add_argument(
+        "--client-network-seed",
+        type=int,
+        default=20260608,
+        help="fixed seed used when --client-network-order shuffle is enabled",
+    )
     parser.add_argument("--cdn-egress-mbit", type=int, default=100, help="server namespace egress rate for CDN/origin bytes")
     parser.add_argument("--cdn-delay-ms", type=int, default=0, help="server namespace egress delay for CDN/origin bytes")
     parser.add_argument("--cdn-loss-pct", type=float, default=0.0, help="server namespace egress loss percentage")
@@ -835,6 +1075,16 @@ def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
             args.poisson_mean_interarrival_s,
             args.arrival_seed,
         )
+    client_profiles: tuple[ClientNetworkProfile, ...] | None = None
+    network_order = "shuffle" if args.client_network_shuffle else args.client_network_order
+    if args.client_network_profiles:
+        client_profiles = parse_client_network_profiles(args.client_network_profiles)
+        if len(client_profiles) != args.clients:
+            raise ValueError("--client-network-profiles length must match --clients")
+    elif args.client_network_mix:
+        client_profiles = expand_client_network_mix(args.client_network_mix, args.clients)
+    if client_profiles is not None:
+        client_profiles = order_client_network_profiles(client_profiles, network_order, args.client_network_seed)
     requested_bitrates = parse_bitrates_kbps(args.bitrates_kbps) if args.bitrates_kbps else None
     origin_uses_m4s = args.origin_m4s_root is not None or (
         args.origin_manifest is not None and args.origin_manifest.is_dir()
@@ -856,6 +1106,9 @@ def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
         client_upload_mbit=args.client_upload_mbit,
         client_delay_ms=args.client_delay_ms,
         client_loss_pct=args.client_loss_pct,
+        client_profiles=client_profiles,
+        client_network_order=network_order,
+        client_network_seed=args.client_network_seed,
         cdn_egress_mbit=args.cdn_egress_mbit,
         cdn_delay_ms=args.cdn_delay_ms,
         cdn_loss_pct=args.cdn_loss_pct,
@@ -865,6 +1118,7 @@ def topology_from_args(args: argparse.Namespace) -> NetnsTopology:
         client_realtime=not args.no_client_realtime,
         disable_p2p=args.disable_p2p,
         base_deadline_s=args.base_deadline_s,
+        abr_w_incentive=args.w_incentive,
         abr_beta=args.beta,
         abr_eta_penalty=args.eta_penalty,
         upload_port=args.upload_port,
@@ -886,6 +1140,8 @@ def main(argv: list[str] | None = None) -> int:
     topology = topology_from_args(args)
     plan = build_experiment_plan(topology)
     if args.dry_run:
+        write_client_network_profiles(topology)
+        print(f"# client network profiles: {topology.out_dir / 'client_network_profiles.csv'}")
         print(bridge_netfilter_dry_run_note(topology))
         print(format_commands(plan))
         print("# cleanup script")

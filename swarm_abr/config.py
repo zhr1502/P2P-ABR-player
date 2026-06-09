@@ -28,6 +28,8 @@ class SwarmAbrConfig:
     mab_exploration: float = 0.8
     mab_initial_rate_mbps: float = 1.0
     mab_failure_penalty: float = 1.0
+    cdn_estimator_window: int = 5
+    cdn_probe_interval_chunks: int = 5
     p2p_enabled: bool = True
     cdn_enabled: bool = True
 
@@ -44,6 +46,10 @@ class SwarmAbrConfig:
             raise ValueError("pool_size must be positive")
         if self.pool_refresh_interval_chunks <= 0:
             raise ValueError("pool_refresh_interval_chunks must be positive")
+        if self.cdn_estimator_window <= 0:
+            raise ValueError("cdn_estimator_window must be positive")
+        if self.cdn_probe_interval_chunks <= 0:
+            raise ValueError("cdn_probe_interval_chunks must be positive")
         if self.transport_mode not in {"tcp", "udp"}:
             raise ValueError("transport_mode must be 'tcp' or 'udp'")
         if not self.p2p_enabled and not self.cdn_enabled:
@@ -91,6 +97,8 @@ def add_config_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--mab-exploration", type=float)
     parser.add_argument("--mab-initial-rate-mbps", type=float)
     parser.add_argument("--mab-failure-penalty", type=float)
+    parser.add_argument("--cdn-estimator-window", type=int)
+    parser.add_argument("--cdn-probe-interval-chunks", type=int)
     parser.add_argument("--disable-p2p", action="store_true")
     parser.add_argument("--disable-cdn", action="store_true")
     return parser

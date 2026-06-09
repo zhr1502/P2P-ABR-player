@@ -2,7 +2,7 @@
 name = "swarm-abr"
 version = "0.1.0"
 description = "Deadline-aware P2P assisted adaptive bitrate simulation and shared models."
-readme = "PLAN.md"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "matplotlib>=3.8",
@@ -14,6 +14,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.2",
+]
+webrtc = [
+    "aiortc>=1.9",
 ]
 
 [project.scripts]

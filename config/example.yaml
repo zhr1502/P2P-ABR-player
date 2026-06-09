@@ -1,0 +1,13 @@
+tracker_url: http://127.0.0.1:9000
+origin_url: http://127.0.0.1:9100
+out_dir: /tmp/swarm_player_0
+session_id: movie-a
+p2p_enabled: true
+upload_host: 127.0.0.1
+realtime: true
+log_level: info
+abr:
+  w_incentive: 6.0
+  base_deadline_s: 2.0
+  micro_chunks: 4
+  swarm_size: 12

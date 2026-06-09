@@ -12,8 +12,12 @@ from swarm_abr.client.runner_netns import (
     build_server_commands,
     build_service_probe_commands,
     bridge_netfilter_dry_run_note,
+    client_network_profile,
     disable_bridge_netfilter,
+    expand_client_network_mix,
     format_commands,
+    order_client_network_profiles,
+    parse_client_network_profiles,
     parse_start_delays_s,
     poisson_start_delays_s,
     restore_bridge_netfilter,
@@ -61,6 +65,67 @@ def test_netns_runner_distinguishes_cdn_egress_and_client_upload_limits() -> Non
         "ip netns exec abr-client-0 tc qdisc replace dev abr-v0p root netem "
         "delay 5ms loss 1.5% rate 7mbit"
     ) in rendered
+
+
+def test_netns_runner_builds_builtin_mixed_client_profiles() -> None:
+    topology = NetnsTopology(clients=24, chunks=3, client_profiles=expand_client_network_mix("mix-a", 24))
+    rendered = format_commands(build_experiment_plan(topology))
+    assert client_network_profile(topology, 0).label == "fast"
+    assert client_network_profile(topology, 12).label == "slow"
+    assert (
+        "ip netns exec abr-client-0 tc qdisc replace dev abr-v0p root netem "
+        "delay 10ms loss 0.0% rate 20mbit"
+    ) in rendered
+    assert (
+        "ip netns exec abr-client-12 tc qdisc replace dev abr-v12p root netem "
+        "delay 40ms loss 1.0% rate 3mbit"
+    ) in rendered
+
+
+def test_netns_runner_rejects_mixed_client_count_mismatch() -> None:
+    with pytest.raises(ValueError, match="defines 24 clients"):
+        expand_client_network_mix("mix-c", 23)
+
+
+def test_netns_runner_parses_explicit_client_network_profiles() -> None:
+    profiles = parse_client_network_profiles("fast:2x20mbit/10ms/0%,slow:1x3/40/1")
+    assert [profile.label for profile in profiles] == ["fast", "fast", "slow"]
+    assert [(profile.upload_mbit, profile.delay_ms, profile.loss_pct) for profile in profiles] == [
+        (20, 10, 0.0),
+        (20, 10, 0.0),
+        (3, 40, 1.0),
+    ]
+
+
+def test_netns_runner_parses_client_network_mix_arg() -> None:
+    args = build_parser().parse_args(["--dry-run", "--clients", "24", "--client-network-mix", "mix-b"])
+    topology = topology_from_args(args)
+    assert topology.client_profiles is not None
+    counts = {profile.label: 0 for profile in topology.client_profiles}
+    for profile in topology.client_profiles:
+        counts[profile.label] += 1
+    assert counts == {"fiber": 6, "home": 12, "weak_mobile": 6}
+
+
+def test_netns_runner_can_shuffle_mixed_client_profiles() -> None:
+    profiles = expand_client_network_mix("mix-a", 24)
+    shuffled = order_client_network_profiles(profiles, "shuffle", seed=7)
+    assert shuffled == order_client_network_profiles(profiles, "shuffle", seed=7)
+    assert sorted(profile.label for profile in shuffled) == sorted(profile.label for profile in profiles)
+    assert [profile.label for profile in shuffled] != [profile.label for profile in profiles]
+    assert len({profile.label for profile in shuffled[:12]}) > 1
+
+
+def test_netns_runner_parses_client_network_shuffle_arg() -> None:
+    args = build_parser().parse_args(
+        ["--dry-run", "--clients", "24", "--client-network-mix", "mix-c", "--client-network-shuffle"]
+    )
+    topology = topology_from_args(args)
+    assert topology.client_network_order == "shuffle"
+    assert topology.client_profiles is not None
+    assert [profile.label for profile in topology.client_profiles] != [
+        profile.label for profile in expand_client_network_mix("mix-c", 24)
+    ]
 
 
 def test_netns_runner_keeps_old_bottleneck_cli_alias() -> None:
@@ -295,6 +360,15 @@ def test_netns_runner_parses_base_deadline() -> None:
     client_command = build_client_commands(topology)[0]
     assert "--base-deadline-s" in client_command
     assert client_command[client_command.index("--base-deadline-s") + 1] == "0.8"
+
+
+def test_netns_runner_parses_w_incentive() -> None:
+    args = build_parser().parse_args(["--dry-run", "--w-incentive", "1.0"])
+    topology = topology_from_args(args)
+    assert topology.abr_w_incentive == 1.0
+    client_command = build_client_commands(topology)[0]
+    assert "--w-incentive" in client_command
+    assert client_command[client_command.index("--w-incentive") + 1] == "1.0"
 
 
 def test_netns_runner_parses_upload_port() -> None:

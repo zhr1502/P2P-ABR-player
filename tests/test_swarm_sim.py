@@ -37,12 +37,37 @@ def test_slow_peer_triggers_ddl_fallback() -> None:
     )
     config = SwarmAbrConfig(
         w_incentive=8.0,
+        eta_penalty=0.0,
         base_deadline_s=0.05,
         micro_chunks=1,
         mab_initial_rate_mbps=1.0,
     )
     result = SwarmSimulator(workload, config).run()
     assert result.summary["ddl_fallback_rate"] > 0.0
+
+
+def test_simulation_marks_stale_cdn_and_probes_next_p2p_chunk() -> None:
+    workload = make_staggered_workload(
+        num_clients=2,
+        num_chunks=4,
+        stagger_s=4.0,
+        cdn_capacity_mbps=20.0,
+        peer_upload_mbps=20.0,
+        seed=6,
+    )
+    config = SwarmAbrConfig(
+        w_incentive=20.0,
+        eta_penalty=0.0,
+        base_deadline_s=2.0,
+        micro_chunks=2,
+        mab_initial_rate_mbps=20.0,
+        cdn_probe_interval_chunks=1,
+    )
+
+    result = SwarmSimulator(workload, config).run()
+    p2p_with_cdn = result.events[(result.events["source"] == "P2P") & (result.events["cdn_bytes"] > 0)]
+    assert not p2p_with_cdn.empty
+    assert not bool(p2p_with_cdn["ddl_fallback"].any())
 
 
 def test_higher_w_does_not_reduce_policy_level_offload_in_same_workload() -> None:

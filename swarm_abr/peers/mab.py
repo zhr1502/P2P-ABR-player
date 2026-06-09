@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -69,7 +70,7 @@ class UcbPeerSelector:
 
     def eta_global(
         self,
-        target_bitrate_mbps: float,
+        cdn_bandwidth_mbps: float,
         top_n: int,
         beta: float = 1.0,
         penalty: float = 0.0,
@@ -79,10 +80,11 @@ class UcbPeerSelector:
         selected = self.select_top_n(top_n, candidates=candidates)
         if not selected:
             return empty_eta
-        c_top = sum(self._peers[peer_id].mean_mbps for peer_id in selected)
-        if c_top <= 0:
+        slowest_mbps = min(self._peers[peer_id].mean_mbps for peer_id in selected)
+        p2p_parallel_capacity_mbps = len(selected) * slowest_mbps
+        if p2p_parallel_capacity_mbps <= 0:
             return empty_eta
-        return max(0.0, float(target_bitrate_mbps) / c_top - 1.0) * beta + penalty
+        return max(0.0, float(cdn_bandwidth_mbps) / p2p_parallel_capacity_mbps - 1.0) * beta + penalty
 
     def means(self) -> dict[int, float]:
         return {peer_id: estimate.mean_mbps for peer_id, estimate in self._peers.items()}
@@ -99,3 +101,34 @@ class UcbPeerSelector:
 
     def estimate(self, peer_id: int) -> PeerEstimate:
         return self._peers[peer_id]
+
+
+class CdnBandwidthEstimator:
+    def __init__(self, window: int = 5, initial_mbps: float = 1.0) -> None:
+        if window <= 0:
+            raise ValueError("window must be positive")
+        self.window = int(window)
+        self.initial_mbps = max(float(initial_mbps), 1e-9)
+        self._samples: deque[float] = deque(maxlen=self.window)
+
+    def observe(self, throughput_mbps: float) -> None:
+        value = float(throughput_mbps)
+        if value > 0:
+            self._samples.append(value)
+
+    def observe_transfer(self, bytes_count: int | float, duration_s: float) -> None:
+        if bytes_count <= 0 or duration_s <= 0:
+            return
+        self.observe(float(bytes_count) * 8.0 / 1_000_000.0 / float(duration_s))
+
+    @property
+    def samples(self) -> tuple[float, ...]:
+        return tuple(self._samples)
+
+    def estimate_mbps(self) -> float:
+        if not self._samples:
+            return self.initial_mbps
+        inverse_sum = sum(1.0 / sample for sample in self._samples if sample > 0)
+        if inverse_sum <= 0:
+            return self.initial_mbps
+        return len(self._samples) / inverse_sum

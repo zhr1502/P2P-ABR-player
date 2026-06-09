@@ -192,13 +192,19 @@ CLI 注入接口：
   - `remove_peer(peer_id)`：移除 peer。
   - `observe(peer_id, throughput_mbps, success=True)`：用一次 micro-chunk 结果更新均值和失败数。
   - `select_top_n(n, candidates=None)`：按 UCB 分数选出 top-N peer。
-  - `eta_global(target_bitrate_mbps, top_n, beta, penalty, candidates=None)`：把 top-N peer 总能力卷成全局 P2P 风险系数。
+  - `eta_global(cdn_bandwidth_mbps, top_n, beta, penalty, candidates=None)`：用 CDN 估计带宽和 top-N peer 的最慢并行能力计算 P2P 风险系数。
   - `means()`：返回 `{peer_id: mean_mbps}` 快照。
   - `ucb_score(peer_id)`：返回单个 peer 的 UCB 分数。
 - `eta_global` 公式：
-  - `C_top = sum(mean_mbps of selected top-N peers)`。
-  - `eta = max(0, target_bitrate_mbps / C_top - 1) * beta + penalty`。
-  - 没有候选或总能力为 0 时返回很大的 `empty_eta`，使策略自然倾向 CDN。
+  - `C_p2p = K * min(mean_mbps of selected top-N peers)`，其中 `K` 是实际选中的 peer 数。
+  - `eta = max(0, cdn_bandwidth_mbps / C_p2p - 1) * beta + penalty`。
+  - 没有候选或并行能力为 0 时返回很大的 `empty_eta`，使策略自然倾向 CDN。
+
+`CdnBandwidthEstimator`
+
+- 维护最近 `cdn_estimator_window` 个 CDN 带宽样本，默认窗口为 5。
+- `observe_transfer(bytes_count, duration_s)`：按单个 CDN 传输片段完成时间记录 Mbps。
+- `estimate_mbps()`：返回最近样本的调和平均；没有样本时返回 `mab_initial_rate_mbps` 作为冷启动先验。
 
 ### 仿真层
 
@@ -337,10 +343,10 @@ P3 客户端位于 `swarm_abr/client/`，详细运行方法见 `docs/p3_client_r
   - 每个 chunk-step 同步刷新 pool membership：从 `/swarm` 获取近邻 peer，经 MAB 排序后保留 `pool_size` 个 members。
   - 决策阶段对 members 发 `have(chunk_id)`，由 peer 的本地 `ChunkStore` 返回可用 quality 列表。
   - 每个 chunk 决策时从已缓存的 Origin manifest 取质量阶梯大小。
-  - `UcbPeerSelector.eta_global()` 计算 P2P 风险膨胀系数。
+  - 用最近 CDN 样本估计 `B_C`，再由 `UcbPeerSelector.eta_global()` 计算 P2P 风险膨胀系数。
   - 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
   - `Source.CDN` 用 `fetch_chunk()` 拉 origin。
-  - `Source.P2P` 用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk，失败或 deadline 超时的片段走 CDN fallback。
+  - `Source.P2P` 用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk，失败或 deadline 超时的片段走 CDN fallback；若连续 `cdn_probe_interval_chunks` 个 chunk 没有 CDN bytes，则下一次 P2P chunk 会让一个 micro 走 CDN probe。
   - `Source.SLEEP` 只推进时间并消耗 buffer，不产生下载 event。
   - 下载完成后写入本地 `ChunkStore`，记录 QoE/rebuffer/offload 事件；本地 store 同时服务其它 peer 的 `have` 与 `request_micro`。
 - P2P deadline 公式为 `base_deadline_s * (1 + ln(1 + buffer_s))`。
@@ -480,7 +486,8 @@ python -m pytest -q
 - 使用 `exploration=0.0` 固定 UCB 排序，避免随机/探索项影响断言。
 - 覆盖内容：
   - 已观测的高速 peer 会被 `select_top_n()` 选中。
-  - `eta_global()` 使用 top-N peer 的总能力计算风险。
+  - `eta_global()` 使用 CDN 估计带宽与 `K * min(mu_j)` 的最慢并行 peer 能力计算风险。
+  - `CdnBandwidthEstimator` 使用最近窗口的调和平均，并在无样本时返回冷启动先验。
   - 失败观测会通过 failure penalty 降低 peer 排名。
 
 `tests/test_swarm_sim.py`

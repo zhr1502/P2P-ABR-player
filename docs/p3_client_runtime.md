@@ -112,10 +112,10 @@ swarm-services --host 127.0.0.1 --tracker-port 9000 --origin-port 9100 --ttl-s 3
 5. 每个 chunk 决策时从本地缓存的 Origin manifest 取当前 chunk 的质量阶梯大小。
 6. 每 `pool_refresh_interval_chunks` 个 chunk 从 Tracker 调 `/swarm` 获取近邻 peer，经 MAB 排序后保留前 `pool_size` 个长连接成员。
 7. 决策时对 pool members 发 `have(chunk_id)`，得到每个 quality 当前有哪些成员可提供。
-8. 用 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
+8. 用最近 CDN 样本的调和平均估计 `B_C`，再由 `UcbPeerSelector.eta_global()` 估算 P2P 风险。
 9. 构造 `SwarmAbrState` 并调用 `SwarmBolaPolicy.select()`。
 10. 若选择 CDN，调用 `fetch_chunk()` 拉完整 chunk。
-11. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。
+11. 若选择 P2P，调用 `fetch_chunk_via_peers_with_size(..., pool=...)` 复用长连接并发拉 micro-chunk；失败或超过 deadline 的 micro 从 origin range fallback。若连续若干 chunk 没有 CDN bytes，则下一次 P2P chunk 会强制一个 micro 走 CDN probe，用该 micro 的完成时间刷新 `B_C`。
 12. 若选择 SLEEP，只推进虚拟/真实时间并消耗 buffer，不产生下载 event。
 13. 下载完成后写入本地 TTL `ChunkStore`，供其它 peer 的 `have` 和 `request_micro` 查询；客户端主链路不再向 Tracker 注册 chunk。
 
@@ -144,6 +144,7 @@ swarm-client-loopback --clients 4 --chunks 8 --stagger-s 4 --realtime --out-dir 
 - `events.csv`：chunk 级事件。
 - `metrics.csv`：client 级聚合指标。
 - `summary.json`：全局 QoE、offload、rebuffer、DDL fallback 和 P2P success 汇总。
+- `source_matrix.csv` / `source_matrix.png`：下载来源占比矩阵，行是下载客户端，列是每个 peer 加最后一列 CDN，单元格是该客户端从对应来源下载的字节占比。
 - `plots/`：bitrate、buffer、QoE、offload 等时序图。
 
 `swarm-client-compare` 会额外输出：
@@ -160,6 +161,7 @@ P3 event 至少包含：
 - `client_id`, `client_label`, `timestamp_s`, `chunk_id`
 - `source`, `quality_idx`, `bitrate_kbps`, `chunk_size_bytes`
 - `cdn_bytes`, `p2p_bytes`, `download_duration_s`, `measured_throughput_mbps`
+- `source_breakdown_json`：本 chunk 内按 peer id 和 CDN 汇总的来源字节数，供 `source_matrix.csv/png` 聚合使用。
 - `buffer_before_s`, `buffer_after_s`, `rebuffer_s`
 - `ddl_fallback`, `p2p_success`, `qoe`
 
@@ -257,6 +259,36 @@ sudo swarm-client-netns --cleanup-only --clients 4 --out-dir /tmp/swarm_p3_netns
 ```bash
 swarm-client-netns --dry-run --clients 8 --chunks 20 --client-upload-mbit 3 --client-delay-ms 30 --client-loss-pct 2.0 --cdn-egress-mbit 80 --out-dir /tmp/swarm_p3_netns_unstable_upload
 ```
+
+netns/tc 支持内置 24-client 异构网络 mix：
+
+```bash
+# Mix A: 12 fast + 12 slow, recommended with video_sizes
+swarm-client-netns --clients 24 --client-network-mix mix-a --cdn-egress-mbit 100 --cdn-delay-ms 0 --cdn-loss-pct 0 --origin-m4s-root /home/zhr1502/project/fairness/data/video_sizes --out-dir /tmp/swarm_mix_a
+
+# Mix B: fiber/home/weak-mobile, recommended with video_sizes
+swarm-client-netns --clients 24 --client-network-mix mix-b --cdn-egress-mbit 100 --cdn-delay-ms 0 --cdn-loss-pct 0 --origin-m4s-root /home/zhr1502/project/fairness/data/video_sizes --out-dir /tmp/swarm_mix_b
+
+# Mix C: normal + stragglers, recommended with pensieve
+swarm-client-netns --clients 24 --client-network-mix mix-c --cdn-egress-mbit 150 --cdn-delay-ms 20 --cdn-loss-pct 0 --origin-m4s-root /home/zhr1502/project/fairness/pensieve/video_server --out-dir /tmp/swarm_mix_c
+
+# Mix D: pure delay gradient, recommended with pensieve
+swarm-client-netns --clients 24 --client-network-mix mix-d --cdn-egress-mbit 150 --cdn-delay-ms 20 --cdn-loss-pct 0 --origin-m4s-root /home/zhr1502/project/fairness/pensieve/video_server --out-dir /tmp/swarm_mix_d
+```
+
+内置 mix 会在 `--out-dir/client_network_profiles.csv` 写出每个 client 的 upload/delay/loss。也可以用显式 profile 覆盖：
+
+```bash
+swarm-client-netns --clients 24 --client-network-profiles 'fast:12x20mbit/10ms/0%,slow:12x3mbit/40ms/1%'
+```
+
+默认 profile 按档位连续分配到 client id；如需把不同档位打散到到达序列里，可加 shuffle，并用 seed 固定结果：
+
+```bash
+swarm-client-netns --clients 24 --client-network-mix mix-a --client-network-order shuffle --client-network-seed 7 --cdn-egress-mbit 100 --cdn-delay-ms 0 --cdn-loss-pct 0
+```
+
+真实 netns run 完成且所有 client 成功退出后，runner 会在顶层 `--out-dir` 合并所有 `client-*/events.csv`，生成组级 `events.csv`、`metrics.csv`、`summary.json`、`plots/` 和 `source_matrix.csv/png`。
 
 netns/tc 也支持相同的 Origin ladder 参数。dry-run 会把 ladder/manifest/m4s-root 传给 `swarm-origin`；客户端不会收到本地 ladder 参数，而是运行时从 Origin `/manifest` 获取：
 

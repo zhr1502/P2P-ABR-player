@@ -72,7 +72,13 @@ def test_run_loopback_clients_offloads_with_staggered_clients(tmp_path) -> None:
         stagger_s=4.0,
         out_dir=tmp_path,
         p2p_enabled=True,
-        abr_config=SwarmAbrConfig(w_incentive=8.0, base_deadline_s=2.0, mab_initial_rate_mbps=5.0),
+        abr_config=SwarmAbrConfig(
+            w_incentive=20.0,
+            base_deadline_s=2.0,
+            mab_initial_rate_mbps=5_000.0,
+            cdn_estimator_window=1,
+            cdn_probe_interval_chunks=10,
+        ),
     )
     assert result.summary["offload_ratio"] > 0.0
     assert int(result.events["p2p_bytes"].sum()) > 0
@@ -135,6 +141,63 @@ def test_later_clients_can_p2p_after_quality_ramp(tmp_path) -> None:
         tail = result.events[(result.events["client_label"] == label) & (result.events["chunk_id"] >= 7)]
         assert int(tail["p2p_bytes"].sum()) > 0
         assert "P2P" in set(tail["source"])
+
+
+def test_swarm_client_marks_stale_cdn_and_probes_next_p2p_chunk() -> None:
+    from swarm_abr.net.micro_fetch import MicroFetchPart, MicroFetchResult
+    from swarm_abr.model import Source
+
+    config = SwarmAbrConfig(cdn_probe_interval_chunks=2, micro_chunks=4)
+    client = SwarmClient(
+        ClientConfig(
+            session_id="s",
+            client_id="client-0",
+            token="token-0",
+            tracker_url="http://tracker",
+            origin_url="http://origin",
+            chunks=1,
+            p2p_enabled=True,
+        ),
+        config,
+    )
+
+    p2p_result = MicroFetchResult(
+        data=b"abcd",
+        cdn_bytes=0,
+        p2p_bytes=4,
+        ddl_fallbacks=0,
+        parts=(
+            MicroFetchPart(0, "P2P", 1, peer_id="peer-1"),
+            MicroFetchPart(1, "P2P", 1, peer_id="peer-2"),
+            MicroFetchPart(2, "P2P", 1, peer_id="peer-3"),
+            MicroFetchPart(3, "P2P", 1, peer_id="peer-4"),
+        ),
+    )
+    client._commit_download(Source.P2P, 0, (p2p_result, 1.0))
+    assert not client.cdn_probe_pending
+    client._commit_download(Source.P2P, 0, (p2p_result, 1.0))
+    assert client.cdn_probe_pending
+    assert client._cdn_probe_micro_idx() == 3
+
+    probe_result = MicroFetchResult(
+        data=b"abcd",
+        cdn_bytes=1,
+        p2p_bytes=3,
+        ddl_fallbacks=0,
+        parts=(
+            MicroFetchPart(0, "P2P", 1, peer_id="peer-1"),
+            MicroFetchPart(1, "P2P", 1, peer_id="peer-2"),
+            MicroFetchPart(2, "P2P", 1, peer_id="peer-3"),
+            MicroFetchPart(3, "CDN", 1, download_s=0.5, probe=True),
+        ),
+    )
+    client._commit_download(Source.P2P, 0, (probe_result, 1.0))
+
+    assert not client.cdn_probe_pending
+    assert client.chunks_since_cdn_sample == 0
+    assert client.cdn_estimator.estimate_mbps() == 0.000016
+    assert not client.events[-1]["ddl_fallback"]
+    assert client.events[-1]["cdn_probe"]
 
 
 def test_swarm_client_falls_back_to_cdn_when_peer_fails(capsys) -> None:

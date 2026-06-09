@@ -10,7 +10,7 @@ import pandas as pd
 from swarm_abr.config import SwarmAbrConfig
 from swarm_abr.metrics import quality_reward, summarize_events
 from swarm_abr.model import ChunkResult, Decision, MicroChunkResult, Source, SwarmAbrState
-from swarm_abr.peers import UcbPeerSelector
+from swarm_abr.peers import CdnBandwidthEstimator, UcbPeerSelector
 from swarm_abr.policy import CdnOnlyBolaPolicy, SwarmBolaPolicy, select_with_quality_peers
 from swarm_abr.sim.workloads import SwarmWorkload
 
@@ -27,6 +27,9 @@ class ClientRuntime:
     total_rebuffer_s: float = 0.0
     finished: bool = False
     mab: UcbPeerSelector | None = None
+    cdn_estimator: CdnBandwidthEstimator | None = None
+    chunks_since_cdn_sample: int = 0
+    cdn_probe_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,10 @@ class SwarmSimulator:
                     initial_rate_mbps=self.config.mab_initial_rate_mbps,
                     exploration=self.config.mab_exploration,
                     failure_penalty=self.config.mab_failure_penalty,
+                ),
+                cdn_estimator=CdnBandwidthEstimator(
+                    window=self.config.cdn_estimator_window,
+                    initial_mbps=self.config.mab_initial_rate_mbps,
                 ),
             )
             for idx, start in enumerate(workload.start_times_s)
@@ -183,6 +190,7 @@ class SwarmSimulator:
         micro_sizes = _split_bytes(size, self.config.micro_chunks)
         deadline_s = self._deadline(client.buffer_s)
         cdn_mbps = self._cdn_fair_share_mbps(timestamp_s)
+        probe_micro_idx = self._cdn_probe_micro_idx(client)
         p2p_bytes = 0
         cdn_bytes = 0
         ddl_fallback = False
@@ -190,7 +198,7 @@ class SwarmSimulator:
         breakdown: list[MicroChunkResult] = []
 
         for micro_idx, micro_size in enumerate(micro_sizes):
-            if micro_idx >= len(selected):
+            if micro_idx == probe_micro_idx:
                 duration = micro_size * 8.0 / 1_000_000.0 / cdn_mbps
                 cdn_bytes += micro_size
                 durations.append(duration)
@@ -205,7 +213,23 @@ class SwarmSimulator:
                 )
                 continue
 
-            peer_id = selected[micro_idx]
+            p2p_slot = micro_idx if probe_micro_idx is None or micro_idx < probe_micro_idx else micro_idx - 1
+            if p2p_slot >= len(selected):
+                duration = micro_size * 8.0 / 1_000_000.0 / cdn_mbps
+                cdn_bytes += micro_size
+                durations.append(duration)
+                breakdown.append(
+                    MicroChunkResult(
+                        micro_idx=micro_idx,
+                        source=Source.CDN,
+                        bytes=micro_size,
+                        download_s=duration,
+                        success=True,
+                    )
+                )
+                continue
+
+            peer_id = selected[p2p_slot]
             profile = self.workload.peer_profile(peer_id)
             upload_mbps = profile.sample_upload_mbps(self.rng)
             latency_s = profile.sample_latency_s(self.rng)
@@ -317,6 +341,7 @@ class SwarmSimulator:
         client.total_rebuffer_s += result.rebuffer_s
         throughput_mbps = result.bytes * 8.0 / 1_000_000.0 / max(result.download_s, 1e-9)
         client.throughput_history_mbps.append(throughput_mbps)
+        self._observe_cdn_samples(client, result)
         client.last_quality_idx = result.quality_idx
         self.results.append(result)
         self.cache.append(
@@ -378,7 +403,7 @@ class SwarmSimulator:
 
         def eta_for_quality(quality_idx: int, peers: list[int]) -> float:
             return mab.eta_global(
-                target_bitrate_mbps=state.bitrate_mbps(quality_idx),
+                cdn_bandwidth_mbps=self._cdn_estimator(client).estimate_mbps(),
                 top_n=self.config.micro_chunks,
                 beta=self.config.beta,
                 penalty=self.config.eta_penalty,
@@ -398,6 +423,34 @@ class SwarmSimulator:
         if client.mab is None:
             raise RuntimeError("client MAB was not initialized")
         return client.mab
+
+    def _cdn_estimator(self, client: ClientRuntime) -> CdnBandwidthEstimator:
+        if client.cdn_estimator is None:
+            raise RuntimeError("client CDN estimator was not initialized")
+        return client.cdn_estimator
+
+    def _cdn_probe_micro_idx(self, client: ClientRuntime) -> int | None:
+        if not client.cdn_probe_pending or not self.config.cdn_enabled:
+            return None
+        return max(0, self.config.micro_chunks - 1)
+
+    def _observe_cdn_samples(self, client: ClientRuntime, result: ChunkResult) -> None:
+        estimator = self._cdn_estimator(client)
+        samples = 0
+        for part in result.micro_breakdown:
+            if part.source != Source.CDN or part.bytes <= 0 or part.download_s <= 0:
+                continue
+            estimator.observe_transfer(part.bytes, part.download_s)
+            samples += 1
+        if samples == 0 and result.cdn_bytes > 0:
+            estimator.observe_transfer(result.cdn_bytes, result.download_s)
+        if result.cdn_bytes > 0:
+            client.chunks_since_cdn_sample = 0
+            client.cdn_probe_pending = False
+        else:
+            client.chunks_since_cdn_sample += 1
+            if client.chunks_since_cdn_sample >= self.config.cdn_probe_interval_chunks:
+                client.cdn_probe_pending = True
 
     def _events_frame(self) -> pd.DataFrame:
         rows = []

@@ -54,6 +54,23 @@ netns/tc runner 的带宽参数分为两类：
 swarm-client-netns --dry-run --clients 8 --chunks 20 --client-upload-mbit 3 --client-delay-ms 30 --client-loss-pct 2.0 --cdn-egress-mbit 80 --out-dir /tmp/swarm_p4_netns_unstable_upload
 ```
 
+`scripts/run_netns_arrival_eval.py` 额外内置了四个 24-client 异构条件：
+
+- `mix_a_fast_slow_seeders`：12 fast `20mbit/10ms/0%` + 12 slow `3mbit/40ms/1%`，默认使用 `data/video_sizes`。
+- `mix_b_three_tier_population`：6 fiber `30mbit/5ms/0%` + 12 home `10mbit/20ms/0.3%` + 6 weak mobile `2mbit/60ms/2%`，默认使用 `data/video_sizes`。
+- `mix_c_stragglers`：21 normal `15mbit/15ms/0.2%` + 3 straggler `12mbit/100ms/4%`，默认使用 `pensieve/video_server`。
+- `mix_d_delay_gradient`：上行/丢包统一 `15mbit/0%`，delay 为 `5/20/40/80ms` 各 6 个，默认使用 `pensieve/video_server`。
+
+示例：
+
+```bash
+python scripts/run_netns_arrival_eval.py --condition mix_c_stragglers --mode all --arrival-process stagger --clients 24 --chunks 60 --out-dir results/netns_mix_eval
+```
+
+上面的批量脚本会按 condition 自动传入对应的 CDN 参数，例如 Mix C/D 使用 `--cdn-egress-mbit 150 --cdn-delay-ms 20 --cdn-loss-pct 0`。如果直接跑 `swarm-client-netns --client-network-mix ...`，需要在命令里显式写这些 CDN 参数。
+
+默认 profile 按档位连续分配；可加 `--client-network-order shuffle --client-network-seed 7` 把不同档位打散到 client id 和到达序列里。每个场景目录会记录 `client_network_profiles.csv`，并输出 `source_matrix.csv` / `source_matrix.png`，矩阵行为下载客户端，列为所有 peer 加 CDN，单元格为下载字节占比；有 mix profile 时矩阵轴标签会带上 client 类别。
+
 默认 ladder 已按 `300,750,1200,1850,2850,4300 kbps` 生成真实 chunk bytes；如需使用真实视频 manifest：
 
 ```bash

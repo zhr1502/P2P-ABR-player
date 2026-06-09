@@ -91,15 +91,124 @@ def write_outputs(events: pd.DataFrame, out_dir: Path) -> tuple[pd.DataFrame, di
     events.to_csv(out_dir / "events.csv", index=False)
     metrics, summary = summarize_events(events)
     metrics.to_csv(out_dir / "metrics.csv", index=False)
+    source_matrix = build_source_matrix(events)
+    if not source_matrix.empty:
+        source_matrix.to_csv(out_dir / "source_matrix.csv", index_label="client")
+        from swarm_abr.plotting import plot_source_matrix
+
+        plot_source_matrix(source_matrix, out_dir / "source_matrix.png")
     with (out_dir / "summary.json").open("w") as f:
         json.dump(_json_safe(summary), f, indent=2)
     return metrics, summary
+
+
+def build_source_matrix(events: pd.DataFrame | Iterable[dict]) -> pd.DataFrame:
+    frame = _as_frame(events)
+    if frame.empty or "source_breakdown_json" not in frame:
+        return pd.DataFrame()
+    client_labels = _client_labels(frame)
+    if not client_labels:
+        return pd.DataFrame()
+    display_labels = _client_display_labels(frame, client_labels)
+    columns = [*client_labels, "CDN"]
+    matrix = pd.DataFrame(0.0, index=client_labels, columns=columns)
+    totals = pd.Series(0.0, index=client_labels)
+    for row in frame.to_dict(orient="records"):
+        client_label = _row_client_label(row)
+        if client_label not in matrix.index:
+            continue
+        breakdown = _parse_source_breakdown(row.get("source_breakdown_json"))
+        for source, raw_bytes in breakdown.items():
+            try:
+                byte_count = float(raw_bytes)
+            except (TypeError, ValueError):
+                continue
+            if byte_count <= 0:
+                continue
+            totals.loc[client_label] += byte_count
+            column = "CDN" if source == "CDN" else str(source)
+            if column in matrix.columns:
+                matrix.loc[client_label, column] += byte_count
+    matrix = matrix.div(totals.replace(0.0, np.nan), axis=0).fillna(0.0)
+    matrix.index = [display_labels.get(label, label) for label in matrix.index]
+    matrix.columns = [display_labels.get(label, label) for label in matrix.columns[:-1]] + ["CDN"]
+    return matrix
 
 
 def _as_frame(events: pd.DataFrame | Iterable[dict]) -> pd.DataFrame:
     if isinstance(events, pd.DataFrame):
         return events.copy()
     return pd.DataFrame(list(events))
+
+
+def _client_labels(frame: pd.DataFrame) -> list[str]:
+    if "client_label" in frame:
+        label_frame = frame[["client_label"]].copy()
+        if "client_id" in frame:
+            label_frame["client_id"] = frame["client_id"]
+        label_frame = label_frame.dropna(subset=["client_label"]).drop_duplicates("client_label")
+        if "client_id" in label_frame:
+            label_frame = label_frame.sort_values(["client_id", "client_label"])
+        else:
+            label_frame = label_frame.sort_values("client_label")
+        return [str(label) for label in label_frame["client_label"]]
+    if "client_id" not in frame:
+        return []
+    values = sorted(frame["client_id"].dropna().unique())
+    return [f"client-{int(value)}" if float(value).is_integer() else str(value) for value in values]
+
+
+def _client_display_labels(frame: pd.DataFrame, client_labels: list[str]) -> dict[str, str]:
+    if "client_profile" not in frame:
+        return {label: label for label in client_labels}
+    labels: dict[str, str] = {}
+    for row in frame.to_dict(orient="records"):
+        label = _row_client_label(row)
+        if label not in client_labels or label in labels:
+            continue
+        profile = row.get("client_profile")
+        if profile is None or pd.isna(profile) or str(profile) == "":
+            labels[label] = label
+        else:
+            labels[label] = f"{label}\n{profile}"
+    for label in client_labels:
+        labels.setdefault(label, label)
+    return labels
+
+
+def _row_client_label(row: dict) -> str:
+    label = row.get("client_label")
+    if label is not None and not pd.isna(label):
+        return str(label)
+    client_id = row.get("client_id")
+    if client_id is None or pd.isna(client_id):
+        return ""
+    try:
+        numeric = float(client_id)
+    except (TypeError, ValueError):
+        return str(client_id)
+    if numeric.is_integer():
+        return f"client-{int(numeric)}"
+    return str(client_id)
+
+
+def _parse_source_breakdown(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return value
+    if value is None:
+        return {}
+    try:
+        if pd.isna(value):
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    try:
+        parsed = json.loads(str(value))
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
 
 
 def _mean_optional(frame: pd.DataFrame, column: str) -> float:
